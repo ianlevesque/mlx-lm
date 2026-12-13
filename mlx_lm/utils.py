@@ -204,6 +204,8 @@ def get_total_parameters(model):
     )
 
     def nparams(m):
+        if hasattr(m, "num_logical_weights"):
+            return m.num_logical_weights
         if hasattr(m, "bits"):
             n = 0 if not hasattr(m, "bias") else m.bias.size
             return n + m.weight.size * 32 // m.bits
@@ -223,6 +225,7 @@ def compute_bits_per_weight(model):
 DEFAULT_ALLOW_PATTERNS = [
     "*.json",
     "model*.safetensors",
+    "exl3-layer-*.safetensors",
     "*.py",
     "tokenizer.model",
     "*.tiktoken",
@@ -384,6 +387,8 @@ def load_model(
     model_config: Optional[Dict[str, Any]] = None,
     get_model_classes: Callable[[dict], Tuple[Type[nn.Module], Type]] = _get_classes,
     trust_remote_code: bool = False,
+    *,
+    tensor_group: Optional[mx.distributed.Group] = None,
 ) -> Tuple[nn.Module, dict]:
     """
     Load and initialize the model from a given path.
@@ -455,7 +460,28 @@ def load_model(
         hf_quant_config = model_path / "hf_quant_config.json"
         if hf_quant_config.exists():
             with open(hf_quant_config, "r") as fid:
-                config["quantization_config"] = json.load(fid)
+                hf_qc = json.load(fid)
+            if (
+                "quant_method" not in hf_qc
+                and isinstance(hf_qc.get("quantization"), dict)
+                and hf_qc["quantization"].get("quant_algo") == "EXL3_K2_LUT_E4M3"
+            ):
+                hf_qc = {
+                    "quant_method": "exl3",
+                    "producer": hf_qc.get("producer", {}),
+                    "exl3": hf_qc["quantization"].get("exl3", {}),
+                }
+            else:
+                hf_qc = {"quant_method": "modelopt", **hf_qc}
+            config["quantization_config"] = hf_qc
+
+    if (
+        isinstance(config.get("quantization_config"), dict)
+        and config["quantization_config"].get("quant_method") == "exl3"
+    ):
+        from mlx_lm.layers.exl3 import dequantize_exl3_dense_weights
+
+        weights = dequantize_exl3_dense_weights(weights, config["quantization_config"])
 
     model_args = model_args_class.from_dict(config)
 
@@ -496,6 +522,17 @@ def load_model(
             from mlx_lm.layers.common import bitnet_quantize
 
             model = bitnet_quantize(model, quantization_config)
+        elif quant_method == "exl3":
+            from mlx_lm.layers.exl3 import apply_exl3_quantization
+
+            weights = apply_exl3_quantization(
+                model,
+                model_path,
+                weights,
+                quantization_config,
+                load_sidecars=bool(weight_files) or strict,
+                tensor_group=tensor_group,
+            )
         elif quant_method == "mxfp4":
             quantization = {"group_size": 32, "bits": 4, "mode": "mxfp4"}
             config["quantization"] = quantization
@@ -896,7 +933,10 @@ def sharded_load(
             )
 
         # Download weights for local shard
-        _download(repo, allow_patterns=local_files)
+        if (model_path / "exl3-manifest.json").exists():
+            for layer_id in range(start, end):
+                local_files.add(f"exl3-layer-{layer_id:05d}.safetensors")
+        _download(repo, allow_patterns=list(local_files))
     else:
         _download(repo)
 
@@ -908,7 +948,11 @@ def sharded_load(
         config=config,
     )
     model, _ = load_model(
-        model_path, lazy=True, strict=False, trust_remote_code=trust_remote_code
+        model_path,
+        lazy=True,
+        strict=False,
+        trust_remote_code=trust_remote_code,
+        tensor_group=tensor_group,
     )
     if tensor_group is not None:
         model.shard(tensor_group)

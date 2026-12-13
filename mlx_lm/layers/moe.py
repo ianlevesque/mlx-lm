@@ -4,6 +4,7 @@ import math
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx.nn.layers.distributed import shard_inplace
 
 from mlx_lm.kernels.switch_glu import can_combine, switch_glu_combine
 from mlx_lm.layers.common import SwiGLU
@@ -13,7 +14,18 @@ __all__ = [
     "SwitchGLU",
     "SwitchLinear",
     "SwitchMLP",
+    "shard_switch_mlp",
 ]
+
+
+def shard_switch_mlp(switch_mlp: nn.Module, group: mx.distributed.Group) -> None:
+    """Shard a ``SwitchGLU`` or ``EXL3SwitchGLU`` across tensor-parallel ``group``."""
+    if hasattr(switch_mlp, "shard"):
+        switch_mlp.shard(group)
+        return
+    shard_inplace(switch_mlp.gate_proj, "all-to-sharded", group=group)
+    shard_inplace(switch_mlp.up_proj, "all-to-sharded", group=group)
+    shard_inplace(switch_mlp.down_proj, "sharded-to-all", group=group)
 
 
 def _gather_sort(x, indices):

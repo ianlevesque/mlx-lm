@@ -1,0 +1,394 @@
+# Copyright © 2026 Apple Inc.
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+from safetensors.numpy import save_file
+
+from mlx_lm.kernels.exl3 import (
+    LUT_E4M3,
+    MCG,
+    MUL1,
+    _reconstruct_rotated_mlx,
+    exl3_reconstruct_rotated,
+    exl3_reconstruct_selected_experts,
+    hadamard_128,
+    tile_position_map_np,
+)
+from mlx_lm.layers.common import SwiGLU
+from mlx_lm.layers.exl3 import (
+    EXL3Linear,
+    EXL3SwitchGLU,
+    EXL3SwitchLinear,
+    plan_exl3_extent,
+    read_exl3_layer_tensors,
+    read_exl3_manifest,
+)
+from mlx_lm.models.kimi_k3.layers import SiTU
+from mlx_lm.utils import compute_bits_per_weight, load_model
+
+
+def _pack_native_tiles_np(edges: np.ndarray, bits: int = 2) -> np.ndarray:
+    """Pack [W, 256] uint8 edge symbols -> [W, 16*bits] int16 native tiles."""
+    vals = edges.astype(np.uint64) & ((1 << bits) - 1)
+    spans = vals.reshape(-1, 16, 16)
+    sym_shifts = np.arange(bits - 1, -1, -1, dtype=np.uint64)
+    bitstream = ((spans[..., None] >> sym_shifts) & 1).reshape(-1, 16, bits * 16)
+    word_shifts = np.arange(15, -1, -1, dtype=np.uint64)
+    words = ((bitstream.reshape(-1, 16, bits, 16) << word_shifts).sum(axis=-1)).astype(
+        np.uint16
+    )
+    flat = words.reshape(-1, 16 * bits)
+    flipped = np.ascontiguousarray(
+        flat.reshape(-1, 8 * bits, 2)[:, :, ::-1].reshape(-1, 16 * bits)
+    )
+    return flipped.view(np.int16)
+
+
+def _float32_to_e4m3_u8_np(arr: np.ndarray) -> np.ndarray:
+    """Encode small finite float32 values into float8_e4m3fn bytes via MLX."""
+    return np.asarray(mx.to_fp8(mx.array(arr.astype(np.float32))))
+
+
+def _write_exl3_layer_sidecar(
+    root: Path,
+    layer_idx: int,
+    num_experts: int,
+    hidden: int,
+    intermediate: int,
+    rng: np.random.Generator,
+    bits: int = 2,
+) -> dict:
+    slots = intermediate // 32
+    ht = hidden // 16
+    it = intermediate // 16
+    wpt = 16 * bits
+
+    gate_edges = rng.integers(0, 1 << bits, size=(num_experts * it * ht, 256), dtype=np.uint8)
+    up_edges = rng.integers(0, 1 << bits, size=(num_experts * it * ht, 256), dtype=np.uint8)
+    down_edges = rng.integers(0, 1 << bits, size=(num_experts * ht * it, 256), dtype=np.uint8)
+
+    gate_t = _pack_native_tiles_np(gate_edges, bits).reshape(num_experts, it, ht, wpt)
+    up_t = _pack_native_tiles_np(up_edges, bits).reshape(num_experts, it, ht, wpt)
+    down_t = _pack_native_tiles_np(down_edges, bits).reshape(num_experts, ht, it, wpt)
+
+    gate_suh = rng.choice(np.array([-1.0, 1.0], dtype=np.float16), size=(num_experts, hidden))
+    up_suh = rng.choice(np.array([-1.0, 1.0], dtype=np.float16), size=(num_experts, hidden))
+    down_svh = (rng.uniform(0.02, 0.08, size=(num_experts, hidden))).astype(np.float16)
+    rotations = (rng.uniform(0.02, 0.08, size=(slots, num_experts, 3, 32))).astype(np.float16)
+
+    per_expert_bytes = 3 * 2 * ht * wpt * 2
+    stride = ((num_experts * per_expert_bytes + 4095) // 4096) * 4096
+    codes = np.zeros((slots, stride), dtype=np.uint8)
+    for s in range(slots):
+        cur = 0
+        for e in range(num_experts):
+            for mat, arr in ((0, gate_t), (1, up_t), (2, down_t)):
+                for p in range(2):
+                    plane = arr[e, 2 * s + p] if mat < 2 else arr[e, :, 2 * s + p]
+                    raw = np.ascontiguousarray(plane).view(np.uint8).reshape(-1)
+                    codes[s, cur : cur + raw.size] = raw
+                    cur += raw.size
+
+    fname = f"exl3-layer-{layer_idx:05d}.safetensors"
+    save_file(
+        {
+            "codes": codes,
+            "rotations": rotations,
+            "gate_suh": gate_suh,
+            "up_suh": up_suh,
+            "down_svh": down_svh,
+        },
+        str(root / fname),
+        metadata={
+            "schema": "exl3-v1",
+            "codebook": "lut_e4m3",
+            "layer": str(layer_idx),
+            "num_experts": str(num_experts),
+            "hidden_size": str(hidden),
+            "intermediate_size": str(intermediate),
+            "slot_channels": "32",
+        },
+    )
+    return {"file": fname, "sha256": "0" * 64}
+
+
+class _FakeGroup:
+    def __init__(self, rank: int, world: int):
+        self._rank = rank
+        self._world = world
+
+    def rank(self) -> int:
+        return self._rank
+
+    def size(self) -> int:
+        return self._world
+
+
+class TestEXL3(unittest.TestCase):
+    def test_reconstruct_rotated_parity_across_rates_and_codebooks(self):
+        rng = np.random.default_rng(0)
+        for codebook in (LUT_E4M3, MCG, MUL1):
+            rates = (2, 3, 4) if codebook == LUT_E4M3 else (2, 4)
+            for bits in rates:
+                edges = rng.integers(0, 1 << bits, size=(3 * 8 * 8, 256), dtype=np.uint8)
+                packed = mx.array(_pack_native_tiles_np(edges, bits).reshape(3, 8, 8, 16 * bits))
+                ref = _reconstruct_rotated_mlx(
+                    packed, bits=bits, codebook=codebook, out_dtype=mx.float16
+                )
+                got = exl3_reconstruct_rotated(
+                    packed, bits=bits, codebook=codebook, out_dtype=mx.float16
+                )
+                mx.eval(ref, got)
+                diff = float(mx.max(mx.abs(ref - got)).item())
+                self.assertEqual(diff, 0.0, f"Mismatch for {codebook} bits={bits}: {diff}")
+
+                sel = mx.array([2, 0], dtype=mx.uint32)
+                got_sel = exl3_reconstruct_selected_experts(
+                    packed, sel, bits=bits, codebook=codebook, out_dtype=mx.float16
+                )
+                mx.eval(got_sel)
+                self.assertEqual(float(mx.max(mx.abs(ref[sel] - got_sel)).item()), 0.0)
+
+    def test_exl3_linear_and_switch_glu_decode_verify_prefill_parity(self):
+        rng = np.random.default_rng(42)
+        lin = EXL3Linear(256, 128, bits=2, codebook=LUT_E4M3, bias=True)
+        lin.trellis = mx.array(
+            _pack_native_tiles_np(rng.integers(0, 4, size=(8 * 16, 256), dtype=np.uint8), 2).reshape(
+                8, 16, 32
+            )
+        )
+        lin.suh = mx.array(rng.choice([-1.0, 1.0], size=(256,)).astype(np.float16))
+        lin.svh = mx.array(rng.uniform(0.05, 0.15, size=(128,)).astype(np.float16))
+        lin.bias = mx.array(rng.normal(0, 0.02, size=(128,)).astype(np.float16))
+
+        # Compare M=1 / M=8 GEMV against M=32 prefill path on identical leading rows
+        x32 = mx.random.normal((1, 32, 256)).astype(mx.bfloat16)
+        y32 = lin(x32)
+        y1 = lin(x32[:, :1, :])
+        y8 = lin(x32[:, :8, :])
+        mx.eval(y32, y1, y8)
+        self.assertLess(float(mx.max(mx.abs(y32[:, :1, :] - y1)).item()), 2e-2)
+        self.assertLess(float(mx.max(mx.abs(y32[:, :8, :] - y8)).item()), 2e-2)
+
+        for act in (SwiGLU(), SiTU(4.0, 25.0)):
+            glu = EXL3SwitchGLU(256, 256, 6, activation=act, bits=2, codebook=LUT_E4M3)
+            for proj in (glu.gate_proj, glu.up_proj, glu.down_proj):
+                nt, kt = proj.output_dims // 16, proj.input_dims // 16
+                proj.trellis = mx.array(
+                    _pack_native_tiles_np(
+                        rng.integers(0, 4, size=(6 * nt * kt, 256), dtype=np.uint8), 2
+                    ).reshape(6, nt, kt, 32)
+                )
+                proj.suh = mx.array(rng.choice([-1.0, 1.0], size=(6, proj.input_dims)).astype(np.float16))
+                proj.svh = mx.array(
+                    rng.uniform(0.03, 0.09, size=(6, proj.output_dims)).astype(np.float16)
+                )
+
+            x_pf = mx.random.normal((1, 24, 256)).astype(mx.bfloat16)
+            inds_pf = mx.array(rng.integers(0, 6, size=(1, 24, 2)), dtype=mx.uint32)
+            sc_pf = mx.softmax(mx.random.normal((1, 24, 2)), axis=-1).astype(mx.bfloat16)
+
+            ref_all = glu._fallback_forward(x_pf, inds_pf)
+            ref_comb = (ref_all * sc_pf[..., None]).sum(axis=-2)
+
+            got_1 = glu.combine(x_pf[:, :1], inds_pf[:, :1], sc_pf[:, :1])
+            got_8 = glu.combine(x_pf[:, :8], inds_pf[:, :8], sc_pf[:, :8])
+            got_24 = glu.combine(x_pf, inds_pf, sc_pf)
+            mx.eval(ref_comb, got_1, got_8, got_24)
+
+            self.assertLess(float(mx.max(mx.abs(ref_comb[:, :1] - got_1)).item()), 2e-2)
+            self.assertLess(float(mx.max(mx.abs(ref_comb[:, :8] - got_8)).item()), 2e-2)
+            self.assertEqual(float(mx.max(mx.abs(ref_comb - got_24)).item()), 0.0)
+
+    def test_exl3_v1_checkpoint_load_and_tp2_slot_sharding_parity(self):
+        rng = np.random.default_rng(7)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Build synthetic KimiK3 checkpoint with layer 0 dense, layer 1 EXL3 MoE,
+            # and per-tensor FP8 dense MLP (`scope="mlp_only"`, matching kimi-k3-exl3-fp8m!)
+            cfg = {
+                "model_type": "kimi_k3",
+                "quantization_config": {
+                    "quant_method": "exl3",
+                    "producer": {"name": "modelopt", "version": "wimshurst-exl3-v1"},
+                    "exl3": {"manifest": "exl3-manifest.json", "codec": "EXL3_K2_LUT_E4M3"},
+                    "dense_fp8": {"scheme": "per_tensor_e4m3", "scope": "mlp_only"},
+                },
+                "text_config": {
+                    "model_type": "kimi_linear",
+                    "vocab_size": 256,
+                    "hidden_size": 256,
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 4,
+                    "intermediate_size": 256,
+                    "rms_norm_eps": 1e-5,
+                    "max_position_embeddings": 1024,
+                    "hidden_act": "situ",
+                    "activation_situ_beta": 4.0,
+                    "activation_situ_linear_beta": 25.0,
+                    "attn_res_block_size": 2,
+                    "q_lora_rank": 128,
+                    "kv_lora_rank": 128,
+                    "qk_nope_head_dim": 32,
+                    "qk_rope_head_dim": 16,
+                    "v_head_dim": 32,
+                    "mla_use_nope": True,
+                    "mla_use_output_gate": True,
+                    "num_experts": 4,
+                    "num_experts_per_token": 2,
+                    "num_shared_experts": 1,
+                    "moe_intermediate_size": 256,
+                    "moe_router_activation_func": "sigmoid",
+                    "moe_renormalize": True,
+                    "routed_scaling_factor": 1.0,
+                    "first_k_dense_replace": 1,
+                    "moe_layer_freq": 1,
+                    "use_grouped_topk": True,
+                    "num_expert_group": 1,
+                    "topk_group": 1,
+                    "routed_expert_hidden_size": 256,
+                    "latent_moe_use_norm": True,
+                    "tie_word_embeddings": True,
+                    "linear_attn_config": {
+                        "kda_layers": [1],
+                        "full_attn_layers": [2],
+                        "num_heads": 4,
+                        "head_dim": 64,
+                        "short_conv_kernel_size": 4,
+                        "use_full_rank_gate": False,
+                        "gate_lower_bound": -5.0,
+                    },
+                },
+            }
+            (root / "config.json").write_text(json.dumps(cfg, indent=2))
+            layer_info = _write_exl3_layer_sidecar(root, 1, 4, 256, 256, rng, bits=2)
+            manifest_raw = {
+                "kind": "exl3-manifest",
+                "schema": "exl3-v1",
+                "codebook": "lut_e4m3",
+                "geometry": {
+                    "num_experts": 4,
+                    "hidden_size": 256,
+                    "intermediate_size": 256,
+                    "slot_channels": 32,
+                    "num_slots": 8,
+                    "moe_layer_indices": [1],
+                },
+                "rates": {"structure": "uniform", "bits": 2},
+                "hadamard": {
+                    "intermediate_hadamard": False,
+                    "per_expert_input_rotations": True,
+                },
+                "layout": {
+                    "row_alignment": 4096,
+                    "extent_alignment_slots": 2,
+                    "extent_barriers": [],
+                },
+                "layers": {"1": layer_info},
+            }
+            (root / "exl3-manifest.json").write_text(json.dumps(manifest_raw, indent=2))
+
+            # Build matching main dense safetensors (with 1 FP8 dense MLP tensor >= 65536 elems)
+            from mlx_lm.models.kimi_k3 import Model as K3Model, ModelArgs as K3Args
+
+            tmpl = K3Model(K3Args.from_dict(cfg))
+            mx.eval(tmpl.parameters())
+            from mlx.utils import tree_flatten
+
+            main_tensors = {}
+            for k, v in tree_flatten(tmpl.parameters()):
+                if ".switch_mlp." in k:
+                    continue
+                # Map internal mlx_lm KimiK3 key names to checkpoint names where needed
+                ck = k
+                if ck.startswith("model.language_model."):
+                    ck = "language_model.model." + ck[len("model.language_model.") :]
+                ck = ck.replace(".mlp.shared_experts.", ".block_sparse_moe.shared_experts.")
+                ck = ck.replace(".mlp.routed_expert_", ".block_sparse_moe.routed_expert_")
+                ck = ck.replace(".mlp.gate.", ".block_sparse_moe.gate.")
+                ck = ck.replace(".mlp.e_score_correction_bias", ".block_sparse_moe.e_score_correction_bias")
+                arr_np = np.asarray(v.astype(mx.float32))
+                if (
+                    ck.startswith("language_model.model.")
+                    and ck.endswith(".weight")
+                    and arr_np.ndim == 2
+                    and arr_np.size >= 65536
+                    and ".self_attn." not in ck
+                    and "embed_tokens" not in ck
+                    and "routed_expert_" not in ck
+                    and "block_sparse_moe.gate" not in ck
+                ):
+                    scale = np.float32(max(float(np.max(np.abs(arr_np))) / 448.0, 1e-6))
+                    main_tensors[ck] = _float32_to_e4m3_u8_np(arr_np / scale)
+                    main_tensors[ck[: -len(".weight")] + ".weight_scale"] = np.array(
+                        scale, dtype=np.float32
+                    )
+                else:
+                    main_tensors[ck] = arr_np.astype(
+                        np.float32
+                        if ck.endswith(("A_log", "dt_bias", "e_score_correction_bias"))
+                        else np.float16
+                    )
+
+            # Split embed_q + unembed_out back into kv_b_proj as in HF checkpoints
+            ap = "language_model.model.layers.1.self_attn"
+            eq = main_tensors.pop(f"{ap}.embed_q.weight")       # [4, 128, 32] -> swapaxes -> [4, 32, 128]
+            uo = main_tensors.pop(f"{ap}.unembed_out.weight")   # [4, 32, 128]
+            kv_b = np.concatenate([np.swapaxes(eq, -1, -2), uo], axis=1).reshape(4 * 64, 128)
+            main_tensors[f"{ap}.kv_b_proj.weight"] = kv_b.astype(np.float16)
+
+            save_file(main_tensors, str(root / "model-00001-of-00001.safetensors"))
+
+            loaded, _ = load_model(root, strict=True)
+            self.assertIsInstance(
+                loaded.model.language_model.layers[1].mlp.switch_mlp, EXL3SwitchGLU
+            )
+            bpw = compute_bits_per_weight(loaded)
+            self.assertGreater(bpw, 2.0)
+            self.assertLess(bpw, 16.0)
+
+            y_full = loaded(mx.array([[1, 2, 3, 4]], dtype=mx.int32))
+            mx.eval(y_full)
+            self.assertEqual(y_full.shape, (1, 4, 256))
+
+            # Verify TP=2 direct slot loading (r0 + r1) matches TP=1 EXL3SwitchGLU output!
+            manifest = read_exl3_manifest(root)
+            glu_tp1 = loaded.model.language_model.layers[1].mlp.switch_mlp
+            x_in = mx.random.normal((1, 5, 256)).astype(mx.bfloat16)
+            inds = mx.array([[[0, 2], [1, 3], [2, 0], [3, 1], [0, 1]]], dtype=mx.uint32)
+            sc = mx.full((1, 5, 2), 0.5, dtype=mx.bfloat16)
+            ref_tp1 = glu_tp1.combine(x_in, inds, sc)
+            mx.eval(ref_tp1)
+
+            parts = []
+            for rank in (0, 1):
+                s0, cnt = plan_exl3_extent(8, 32, 2, rank)
+                t_dict = read_exl3_layer_tensors(
+                    root, manifest, 1, first_slot=s0, slot_count=cnt
+                )
+                glu_r = EXL3SwitchGLU(
+                    256,
+                    cnt * 32,
+                    4,
+                    activation=SiTU(4.0, 25.0),
+                    bits=2,
+                    codebook=LUT_E4M3,
+                    pre_sharded_world=2,
+                )
+                glu_r.load_weights(list(t_dict.items()), strict=True)
+                glu_r.shard(_FakeGroup(rank, 2))  # idempotent when pre_sharded_world == 2
+                parts.append(glu_r.combine(x_in, inds, sc))
+            sum_tp2 = parts[0] + parts[1]
+            mx.eval(sum_tp2)
+            self.assertLess(float(mx.max(mx.abs(ref_tp1 - sum_tp2)).item()), 2e-2)
+
+
+if __name__ == "__main__":
+    unittest.main()
