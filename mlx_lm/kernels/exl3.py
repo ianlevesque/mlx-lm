@@ -374,11 +374,11 @@ inline uint lut_e4m3_perm12(uint16_t cw) {
     return ((rev_b ^ bkey) << uint(width - 4u)) | low_top;
 }
 
-template <int CODEBOOK, int BITS>
+template <int CODEBOOK, int BITS, typename DTabPtr>
 inline half decode_trellis_half(
     uint16_t cw,
     const threadgroup half* vtab_tg,
-    const device half* dtab
+    DTabPtr dtab
 ) {
     if (CODEBOOK == 0) {
         return vtab_tg[lut_e4m3_perm12<BITS>(cw)];
@@ -386,11 +386,11 @@ inline half decode_trellis_half(
     return dtab[uint(cw)];
 }
 
-template <int CODEBOOK, int BITS>
+template <int CODEBOOK, int BITS, typename DTabPtr>
 inline float decode_trellis_val(
     uint16_t cw,
     const threadgroup half* vtab_tg,
-    const device half* dtab
+    DTabPtr dtab
 ) {
     return float(decode_trellis_half<CODEBOOK, BITS>(cw, vtab_tg, dtab));
 }
@@ -864,9 +864,9 @@ _POST_HAD_COMBINE_SORTED_SOURCE = """
 _NAX_METAL_HEADER = _METAL_HEADER + """
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
-template <int BM>
+template <int BM, typename OffPtr>
 inline bool exl3_schedule_row_tile(
-    const device int* offsets,
+    OffPtr offsets,
     int num_groups,
     int M,
     int tile,
