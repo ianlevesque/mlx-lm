@@ -15,6 +15,8 @@ from mlx_lm.kernels.exl3 import (
     MCG,
     MUL1,
     _reconstruct_rotated_mlx,
+    direct_table_e4m3_u8,
+    direct_table_f16,
     exl3_reconstruct_rotated,
     exl3_reconstruct_selected_experts,
     hadamard_128,
@@ -156,6 +158,14 @@ class TestEXL3(unittest.TestCase):
                 self.assertEqual(float(mx.max(mx.abs(ref[sel] - got_sel)).item()), 0.0)
 
     def test_exl3_linear_and_switch_glu_decode_verify_prefill_parity(self):
+        mx.random.seed(42)
+        for bits in (2, 3, 4):
+            u8_tab = np.asarray(direct_table_e4m3_u8(bits)).astype(np.uint16)
+            f16_bits = ((u8_tab & 0x80) << 8) | ((u8_tab & 0x7F) << 7)
+            recon = f16_bits.view(np.float16).astype(np.float32) * np.float32(256.0)
+            ref_tab = np.asarray(direct_table_f16(LUT_E4M3, bits)).astype(np.float32)
+            self.assertTrue(np.array_equal(recon, ref_tab))
+
         rng = np.random.default_rng(42)
         lin = EXL3Linear(256, 128, bits=2, codebook=LUT_E4M3, bias=True)
         lin.trellis = mx.array(
