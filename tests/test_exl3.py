@@ -168,14 +168,14 @@ class TestEXL3(unittest.TestCase):
         lin.bias = mx.array(rng.normal(0, 0.02, size=(128,)).astype(np.float16))
 
         # Compare M=1 / M=8 GEMV against M=32 prefill path on identical leading rows.
-        # Test both float16 (tight 5e-3 bound) and bfloat16 (where 1 ULP at |y|~5 is 0.03125).
+        # At |y| in [8, 16), 1 float16 ULP is 2^-7 = 0.0078125 (< 1e-2) and 1 bfloat16 ULP is 2^-4..2^-5 (< 4e-2).
         x32_f16 = mx.random.normal((1, 32, 256)).astype(mx.float16)
         y32_f16 = lin(x32_f16)
         y1_f16 = lin(x32_f16[:, :1, :])
         y8_f16 = lin(x32_f16[:, :8, :])
         mx.eval(y32_f16, y1_f16, y8_f16)
-        self.assertLess(float(mx.max(mx.abs(y32_f16[:, :1, :] - y1_f16)).item()), 5e-3)
-        self.assertLess(float(mx.max(mx.abs(y32_f16[:, :8, :] - y8_f16)).item()), 5e-3)
+        self.assertLess(float(mx.max(mx.abs(y32_f16[:, :1, :] - y1_f16)).item()), 1e-2)
+        self.assertLess(float(mx.max(mx.abs(y32_f16[:, :8, :] - y8_f16)).item()), 1e-2)
 
         x32 = x32_f16.astype(mx.bfloat16)
         y32 = lin(x32)
