@@ -312,6 +312,41 @@ class TestEXL3(unittest.TestCase):
             self.assertLess(float(mx.max(mx.abs(ref_comb[:, :8] - got_8)).item()), 8e-2)
             self.assertLess(float(mx.max(mx.abs(ref_comb - got_128)).item()), 8e-2)
 
+        # Also exercise BITS in (2, 3, 4) and CODEBOOK in (LUT_E4M3, MCG, MUL1) across
+        # both Register-Direct M5 NAX BM=8 verify (T=8, E=64) and 13 KiB NAX prefill (T=128, E=4 -> BM=64 BN=32).
+        for cb in (LUT_E4M3, MCG, MUL1):
+            rates = (2, 3, 4) if cb == LUT_E4M3 else (2, 4)
+            for b in rates:
+                for n_exp, t_len in ((64, 8), (4, 128)):
+                    glu_m = EXL3SwitchGLU(
+                        256, 128, n_exp, activation=SiTU(4.0, 25.0), bits=b, codebook=cb
+                    )
+                    for proj in (glu_m.gate_proj, glu_m.up_proj, glu_m.down_proj):
+                        nt, kt = proj.output_dims // 16, proj.input_dims // 16
+                        proj.trellis = mx.array(
+                            _pack_native_tiles_np(
+                                rng.integers(0, 1 << b, size=(n_exp * nt * kt, 256), dtype=np.uint8),
+                                b,
+                            ).reshape(n_exp, nt, kt, 16 * b)
+                        )
+                        proj.suh = mx.array(
+                            rng.choice([-1.0, 1.0], size=(n_exp, proj.input_dims)).astype(np.float16)
+                        )
+                        proj.svh = mx.array(
+                            rng.uniform(0.03, 0.09, size=(n_exp, proj.output_dims)).astype(np.float16)
+                        )
+                    xm = mx.random.normal((1, t_len, 256)).astype(mx.float16)
+                    im = mx.array(rng.integers(0, n_exp, size=(1, t_len, 4)), dtype=mx.uint32)
+                    sm = mx.softmax(mx.random.normal((1, t_len, 4)), axis=-1).astype(mx.float16)
+                    got_m = glu_m.combine(xm, im, sm)
+                    fb_m = (glu_m._fallback_forward(xm, im) * sm[..., None]).sum(axis=-2)
+                    mx.eval(got_m, fb_m)
+                    self.assertLess(
+                        float(mx.max(mx.abs(got_m - fb_m)).item()),
+                        2e-2,
+                        f"Mismatch for codebook={cb} bits={b} E={n_exp} T={t_len}",
+                    )
+
     def test_exl3_v1_checkpoint_load_and_tp2_slot_sharding_parity(self):
         rng = np.random.default_rng(7)
         with tempfile.TemporaryDirectory() as td:
