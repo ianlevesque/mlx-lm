@@ -13,7 +13,7 @@ from mlx_lm.layers.moe import SwitchGLU
 from mlx_lm.layers.recurrent import gated_delta_update, normalize_qk
 from mlx_lm.models.cache import KVCache
 from mlx_lm.models.kimi_k3.config import TextArgs
-from mlx_lm.models.kimi_k3.kernels import attn_res_combine
+from mlx_lm.models.kimi_k3.kernels import attn_res_combine, attn_res_norm_combine
 from mlx_lm.models.kimi_linear.layers import ShortConv1d
 
 __all__ = [
@@ -25,6 +25,7 @@ __all__ = [
     "ResidualBlocks",
     "SiTU",
     "attn_res_mix",
+    "attn_res_norm_mix",
 ]
 
 
@@ -59,19 +60,61 @@ class KimiK3MLP(nn.Module):
 class ResidualBlocks:
     def __init__(self, eps: float):
         self.eps = eps
-        self.raw = None
-        self.inv_rms = None
+        self._blocks: list[mx.array] = []
+        self._inv_rms_list: list[mx.array] = []
+        self._raw_cache: Optional[mx.array] = None
+        self._inv_rms_cache: Optional[mx.array] = None
 
-    def append(self, x: mx.array):
-        xf = x.astype(mx.float32)
-        n = mx.rsqrt((xf * xf).mean(axis=-1) + self.eps)[None]
-        r = x[None]
-        if self.raw is None:
-            self.raw = r
-            self.inv_rms = n
+    def __len__(self) -> int:
+        return len(self._blocks)
+
+    @property
+    def raw(self) -> Optional[mx.array]:
+        if not self._blocks:
+            return None
+        if self._raw_cache is None:
+            self._raw_cache = mx.stack(self._blocks, axis=0)
+        return self._raw_cache
+
+    @raw.setter
+    def raw(self, v: Optional[mx.array]) -> None:
+        if v is None:
+            self._blocks = []
+            self._raw_cache = None
         else:
-            self.raw = mx.concatenate([self.raw, r])
-            self.inv_rms = mx.concatenate([self.inv_rms, n])
+            self._blocks = [v[i] for i in range(v.shape[0])]
+            self._raw_cache = v
+
+    @property
+    def inv_rms(self) -> Optional[mx.array]:
+        if not self._inv_rms_list:
+            return None
+        if self._inv_rms_cache is None:
+            lead_shape = self._blocks[0].shape[:-1] if self._blocks else (-1,)
+            self._inv_rms_cache = mx.stack(
+                [ir.reshape(lead_shape) for ir in self._inv_rms_list], axis=0
+            )
+        return self._inv_rms_cache
+
+    @inv_rms.setter
+    def inv_rms(self, v: Optional[mx.array]) -> None:
+        if v is None:
+            self._inv_rms_list = []
+            self._inv_rms_cache = None
+        else:
+            self._inv_rms_list = [v[i].reshape(-1) for i in range(v.shape[0])]
+            self._inv_rms_cache = v
+
+    def append(self, x: mx.array, precomputed_inv_rms: Optional[mx.array] = None):
+        if precomputed_inv_rms is None:
+            xf = x.astype(mx.float32)
+            ir = mx.rsqrt((xf * xf).mean(axis=-1) + self.eps).reshape(-1)
+        else:
+            ir = precomputed_inv_rms.reshape(-1)
+        self._blocks.append(x)
+        self._inv_rms_list.append(ir)
+        self._raw_cache = None
+        self._inv_rms_cache = None
 
 
 class KimiK3DeltaAttention(nn.Module):
@@ -491,11 +534,43 @@ def attn_res_mix(
     eps: float,
     use_kernel: bool = True,
 ) -> mx.array:
-    if blocks.raw is None:
+    if len(blocks) == 0:
         return partial_sum
     return attn_res_combine(
         blocks.raw, blocks.inv_rms, partial_sum, w_eff, eps, use_kernel=use_kernel
     )
+
+
+def attn_res_norm_mix(
+    blocks: ResidualBlocks,
+    partial_sum: mx.array,
+    w_eff: mx.array,
+    norm: nn.RMSNorm,
+    eps: float,
+    use_kernel: bool = True,
+    *,
+    append_block: bool = False,
+) -> mx.array:
+    if use_kernel and eps == norm.eps:
+        fused = attn_res_norm_combine(
+            blocks._blocks,
+            blocks._inv_rms_list,
+            partial_sum,
+            w_eff,
+            norm.weight,
+            eps,
+            emit_inv_rms=append_block,
+        )
+        if fused is not None:
+            out, p_ir = fused
+            if append_block:
+                blocks.append(partial_sum, precomputed_inv_rms=p_ir)
+            return out
+
+    h = attn_res_mix(blocks, partial_sum, w_eff, eps, use_kernel=use_kernel)
+    if append_block:
+        blocks.append(partial_sum)
+    return norm(h)
 
 
 class KimiK3DecoderLayer(nn.Module):
@@ -556,18 +631,28 @@ class KimiK3DecoderLayer(nn.Module):
             ) * self.mlp_res_proj.weight.reshape(-1)
 
         partial_sum = x
-        h = attn_res_mix(
-            blocks, partial_sum, self._attn_res_w_eff, self.eps, not self.training
+        normed_h = attn_res_norm_mix(
+            blocks,
+            partial_sum,
+            self._attn_res_w_eff,
+            self.input_layernorm,
+            self.eps,
+            not self.training,
+            append_block=self.is_block_start,
         )
         if self.is_block_start:
-            blocks.append(partial_sum)
             partial_sum = None
 
-        y = self.self_attn(self.input_layernorm(h), mask, cache)
+        y = self.self_attn(normed_h, mask, cache)
         partial_sum = y if partial_sum is None else partial_sum + y
 
-        h = attn_res_mix(
-            blocks, partial_sum, self._mlp_res_w_eff, self.eps, not self.training
+        normed_mlp_h = attn_res_norm_mix(
+            blocks,
+            partial_sum,
+            self._mlp_res_w_eff,
+            self.post_attention_layernorm,
+            self.eps,
+            not self.training,
         )
-        partial_sum = partial_sum + self.mlp(self.post_attention_layernorm(h))
+        partial_sum = partial_sum + self.mlp(normed_mlp_h)
         return partial_sum, blocks

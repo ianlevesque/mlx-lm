@@ -17,6 +17,7 @@ from mlx_lm.models.kimi_k3.layers import (
     KimiK3SparseMoE,
     ResidualBlocks,
     attn_res_mix,
+    attn_res_norm_mix,
 )
 
 __all__ = [
@@ -116,6 +117,15 @@ class KimiK3TextModel(nn.Module):
                 self._output_res_w_eff = self.output_attn_res_norm.weight.astype(
                     mx.float32
                 ) * self.output_attn_res_proj.weight.reshape(-1)
+            if pipeline_size == 1:
+                return attn_res_norm_mix(
+                    blocks,
+                    h,
+                    self._output_res_w_eff,
+                    self.norm,
+                    self.args.rms_norm_eps,
+                    not self.training,
+                )
             h = attn_res_mix(
                 blocks,
                 h,

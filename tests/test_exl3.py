@@ -700,6 +700,37 @@ class TestEXL3(unittest.TestCase):
                 loaded_r0.model.layers[1].mlp.switch_mlp.gate_proj.output_dims, 128
             )
 
+    def test_kimi_k3_fused_attn_res_norm_mix(self):
+        """Verify fused pointer-direct AttnRes + RMSNorm matches reference across K=0..8."""
+        import mlx.nn as nn
+        from mlx_lm.models.kimi_k3.layers import ResidualBlocks, attn_res_mix, attn_res_norm_mix
+
+        mx.random.seed(77)
+        eps = 1e-5
+        for D in (1024, 2048):
+            norm = nn.RMSNorm(D, eps=eps)
+            norm.weight = (mx.random.normal((D,)) * 0.1 + 1.0).astype(mx.bfloat16)
+            w_eff = (mx.random.normal((D,)) * 0.05).astype(mx.float32)
+            rb_fused = ResidualBlocks(eps)
+            rb_ref = ResidualBlocks(eps)
+            for k in range(9):
+                x = (mx.random.normal((1, 5, D)) * 0.2).astype(mx.bfloat16)
+                append_now = k < 8
+                out_fused = attn_res_norm_mix(
+                    rb_fused, x, w_eff, norm, eps, use_kernel=True, append_block=append_now
+                )
+                h_ref = attn_res_mix(rb_ref, x, w_eff, eps, use_kernel=False)
+                if append_now:
+                    rb_ref.append(x)
+                out_ref = norm(h_ref)
+                mx.eval(out_fused, out_ref)
+                diff = float(
+                    mx.max(mx.abs(out_fused.astype(mx.float32) - out_ref.astype(mx.float32))).item()
+                )
+                self.assertLess(diff, 7e-2, f"Mismatch at D={D}, K={k}: {diff}")
+            self.assertEqual(rb_fused.raw.shape, (8, 1, 5, D))
+            self.assertEqual(rb_fused.inv_rms.shape, (8, 1, 5))
+
 
 if __name__ == "__main__":
     unittest.main()
