@@ -872,10 +872,10 @@ _TILE_SCHEDULE_SOURCE = """
 _MOE_GROUPED_GATE_UP_GEMV_SOURCE = """
     uint sg = simdgroup_index_in_threadgroup;
     uint lane = thread_index_in_simdgroup;
-    int4 sc = reinterpret_cast<const device int4*>(sched)[threadgroup_position_in_grid.y];
-    int y_row = sc.x;
-    int expert = sc.y;
-    int nrows = sc.z;
+    uint sb = threadgroup_position_in_grid.y * 4u;
+    int y_row = sched[sb];
+    int expert = sched[sb + 1u];
+    int nrows = sched[sb + 2u];
     if (nrows <= 0) {
         return;
     }
@@ -993,10 +993,10 @@ _MOE_GROUPED_GATE_UP_GEMV_SOURCE = """
 _MOE_GROUPED_SINGLE_GEMV_SOURCE = """
     uint sg = simdgroup_index_in_threadgroup;
     uint lane = thread_index_in_simdgroup;
-    int4 sc = reinterpret_cast<const device int4*>(sched)[threadgroup_position_in_grid.y];
-    int y_row = sc.x;
-    int expert = sc.y;
-    int nrows = sc.z;
+    uint sb = threadgroup_position_in_grid.y * 4u;
+    int y_row = sched[sb];
+    int expert = sched[sb + 1u];
+    int nrows = sched[sb + 2u];
     if (nrows <= 0) {
         return;
     }
@@ -1118,22 +1118,24 @@ _NAX_GROUPED_SINGLE_MM_SOURCE = """
     uint sg = simdgroup_index_in_threadgroup;
     uint lane = thread_index_in_simdgroup;
 
-    int4 sc = reinterpret_cast<const device int4*>(sched)[threadgroup_position_in_grid.y];
-    int y_row = sc.x;
-    int group = sc.y;
-    short tgp_bm = short(sc.z);
+    uint sb = threadgroup_position_in_grid.y * 4u;
+    int y_row = sched[sb];
+    int group = sched[sb + 1u];
+    short tgp_bm = short(sched[sb + 2u]);
     if (tgp_bm <= 0) {
         return;
     }
 
     constexpr uint BK_PAD = 72u;
+    constexpr uint BN_TILES = uint(BN / 16);
+    constexpr bool DOUBLE_BUF = (BN == 32);
     constexpr uint WPT = uint(16 * BITS);
     constexpr uint K_DIM = uint(K_TILES) * 16u;
     constexpr uint N_DIM = uint(N_TILES) * 16u;
 
-    // 8,192 B (vtab_tg) + 9,216 B (Ws[64 * 72]) = 17,408 B (>= 17.0 KiB -> 2 TGs/core on M5 Ultra, zero spills)
+    // 8,192 B (vtab_tg) + 9,216 B (Ws[4608]) = 17,408 B in both BN=64 (single-buf) and BN=32 (double-buf)
     threadgroup half vtab_tg[4096];
-    threadgroup half Ws[64 * BK_PAD];
+    threadgroup half Ws[4608];
 
     if (CODEBOOK == 0) {
         const device uint4* vsrc = reinterpret_cast<const device uint4*>(vtab);
@@ -1145,9 +1147,9 @@ _NAX_GROUPED_SINGLE_MM_SOURCE = """
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    uint nt_base = threadgroup_position_in_grid.x * 4u;
-    uint sg_m = (sg >> 1) * 16u;
-    uint sg_n = (sg & 1u) * 32u;
+    uint nt_base = threadgroup_position_in_grid.x * BN_TILES;
+    uint sg_m = (sg / uint(WN)) * 16u;
+    uint sg_n = (sg % uint(WN)) * 32u;
 
     short qid = short(lane >> 2);
     short fm = ((qid & 4) | (short(lane >> 1) & 3));
@@ -1155,33 +1157,41 @@ _NAX_GROUPED_SINGLE_MM_SOURCE = """
 
     uint r_col = lane & 3u;
     uint n0 = lane >> 2;
-    uint ks[4] = {2u * r_col, 2u * r_col + 1u, 2u * r_col + 8u, 2u * r_col + 9u};
+    uint ks0 = 2u * r_col, ks2 = ks0 + 8u;
 
     vec<float, 8> c0 = vec<float, 8>(0.0f);
     vec<float, 8> c1 = vec<float, 8>(0.0f);
 
+    uint buf = 0u;
     for (uint kt_base = 0u; kt_base < uint(K_TILES); kt_base += 4u) {
+        threadgroup half* cur_Ws = DOUBLE_BUF ? (Ws + buf * (32u * BK_PAD)) : Ws;
         #pragma clang loop unroll(full)
-        for (uint nl = 0u; nl < 4u; ++nl) {
+        for (uint nl = 0u; nl < BN_TILES; ++nl) {
             uint kl = sg;
             uint nt = nt_base + nl;
             uint kt = kt_base + kl;
-            threadgroup half* ws_tile = Ws + (nl * 16u) * BK_PAD + kl * 16u;
+            threadgroup half* ws_tile = cur_Ws + (nl * 16u) * BK_PAD + kl * 16u;
             if (nt < uint(N_TILES) && kt < uint(K_TILES)) {
                 size_t tile_idx = (size_t(group) * size_t(N_TILES) + size_t(nt)) * size_t(K_TILES) + size_t(kt);
                 uint16_t st[8];
                 unpack_states8<BITS>(trellis + tile_idx * size_t(WPT), lane, st);
-                for (int j = 0; j < 4; ++j) {
-                    ws_tile[n0 * BK_PAD + ks[j]] =
-                        decode_trellis_half<CODEBOOK, BITS>(st[j], vtab_tg, dtab);
-                    ws_tile[(n0 + 8u) * BK_PAD + ks[j]] =
-                        decode_trellis_half<CODEBOOK, BITS>(st[j + 4], vtab_tg, dtab);
-                }
+                *reinterpret_cast<threadgroup half2*>(ws_tile + n0 * BK_PAD + ks0) = half2(
+                    decode_trellis_half<CODEBOOK, BITS>(st[0], vtab_tg, dtab),
+                    decode_trellis_half<CODEBOOK, BITS>(st[1], vtab_tg, dtab));
+                *reinterpret_cast<threadgroup half2*>(ws_tile + n0 * BK_PAD + ks2) = half2(
+                    decode_trellis_half<CODEBOOK, BITS>(st[2], vtab_tg, dtab),
+                    decode_trellis_half<CODEBOOK, BITS>(st[3], vtab_tg, dtab));
+                *reinterpret_cast<threadgroup half2*>(ws_tile + (n0 + 8u) * BK_PAD + ks0) = half2(
+                    decode_trellis_half<CODEBOOK, BITS>(st[4], vtab_tg, dtab),
+                    decode_trellis_half<CODEBOOK, BITS>(st[5], vtab_tg, dtab));
+                *reinterpret_cast<threadgroup half2*>(ws_tile + (n0 + 8u) * BK_PAD + ks2) = half2(
+                    decode_trellis_half<CODEBOOK, BITS>(st[6], vtab_tg, dtab),
+                    decode_trellis_half<CODEBOOK, BITS>(st[7], vtab_tg, dtab));
             } else {
-                for (int j = 0; j < 4; ++j) {
-                    ws_tile[n0 * BK_PAD + ks[j]] = half(0.0f);
-                    ws_tile[(n0 + 8u) * BK_PAD + ks[j]] = half(0.0f);
-                }
+                *reinterpret_cast<threadgroup half2*>(ws_tile + n0 * BK_PAD + ks0) = half2(0.0h);
+                *reinterpret_cast<threadgroup half2*>(ws_tile + n0 * BK_PAD + ks2) = half2(0.0h);
+                *reinterpret_cast<threadgroup half2*>(ws_tile + (n0 + 8u) * BK_PAD + ks0) = half2(0.0h);
+                *reinterpret_cast<threadgroup half2*>(ws_tile + (n0 + 8u) * BK_PAD + ks2) = half2(0.0h);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1193,7 +1203,7 @@ _NAX_GROUPED_SINGLE_MM_SOURCE = """
                 uint k_sub = kl * 16u + uint(fn);
                 size_t k_glob = size_t(kt_base) * 16u + size_t(k_sub);
                 if (k_glob < size_t(K_DIM)) {
-                    const threadgroup half* p0 = Ws + (sg_n + uint(fm)) * BK_PAD + k_sub;
+                    const threadgroup half* p0 = cur_Ws + (sg_n + uint(fm)) * BK_PAD + k_sub;
                     const threadgroup half* p1 = p0 + 16u * BK_PAD;
                     vec<half, 4> b0_lo = *reinterpret_cast<const threadgroup vec<half, 4>*>(p0);
                     vec<half, 4> b0_hi = *reinterpret_cast<const threadgroup vec<half, 4>*>(p0 + 8u * BK_PAD);
@@ -1217,7 +1227,11 @@ _NAX_GROUPED_SINGLE_MM_SOURCE = """
                 }
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (DOUBLE_BUF) {
+            buf ^= 1u;
+        } else {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     uint out_col0 = nt_base * 16u + sg_n + uint(fn);
@@ -1604,14 +1618,15 @@ def exl3_linear_forward(
         )
         vtab = lut_e4m3_value_table_f16()
         dtab = direct_table_f16(cb, bits) if cb != LUT_E4M3 else vtab
-        n_blocks = (out_features + 63) // 64
-        m_tiles = (rows + 31) // 32
+        bm, bn, wn = (64, 32, 1) if rows >= 64 else (32, 64, 2)
+        n_blocks = (out_features + bn - 1) // bn
+        m_tiles = (rows + bm - 1) // bm
         (sched,) = _tile_schedule_kernel()(
             inputs=[_zero_offset_i32()],
             template=[
                 ("NUM_EXPERTS", 1),
                 ("M_PAIRS", rows),
-                ("BM", 32),
+                ("BM", bm),
                 ("MAX_TILES", m_tiles),
             ],
             grid=(32, 1, 1),
@@ -1626,6 +1641,8 @@ def exl3_linear_forward(
                 ("BITS", bits),
                 ("N_TILES", nt),
                 ("K_TILES", kt),
+                ("BN", bn),
+                ("WN", wn),
             ],
             grid=(n_blocks * 128, m_tiles, 1),
             threadgroup=(128, 1, 1),
@@ -1828,14 +1845,15 @@ def exl3_switch_linear_forward(
         else:
             vtab = lut_e4m3_value_table_f16()
             dtab = direct_table_f16(cb, bits) if cb != LUT_E4M3 else vtab
-            n_blocks = (out_features + 63) // 64
-            max_row_tiles = min(pairs, (pairs // 32) + min(pairs, num_experts))
+            bm, bn, wn = (64, 32, 1) if pairs > 16 * num_experts else (32, 64, 2)
+            n_blocks = (out_features + bn - 1) // bn
+            max_row_tiles = min(pairs, (pairs // bm) + min(pairs, num_experts))
             (sched,) = _tile_schedule_kernel()(
                 inputs=[offsets],
                 template=[
                     ("NUM_EXPERTS", num_experts),
                     ("M_PAIRS", pairs),
-                    ("BM", 32),
+                    ("BM", bm),
                     ("MAX_TILES", max_row_tiles),
                 ],
                 grid=(32, 1, 1),
@@ -1850,6 +1868,8 @@ def exl3_switch_linear_forward(
                     ("BITS", bits),
                     ("N_TILES", nt),
                     ("K_TILES", kt),
+                    ("BN", bn),
+                    ("WN", wn),
                 ],
                 grid=(n_blocks * 128, max_row_tiles, 1),
                 threadgroup=(128, 1, 1),
@@ -2190,8 +2210,6 @@ def _compiled_moe_nax_grouped_fn(
     ht = h_dim // 16
     it = i_dim // 16
     off_grid_x = ((num_experts + 127) // 128) * 128
-    gu_n_blocks = (i_dim + 63) // 64
-    dn_n_blocks = (h_dim + 63) // 64
 
     def run(
         x2d,
@@ -2225,13 +2243,16 @@ def _compiled_moe_nax_grouped_fn(
             output_shapes=[(num_experts,)],
             output_dtypes=[mx.int32],
         )
-        max_tiles = min(pairs, (pairs // 32) + min(pairs, num_experts))
+        bm, bn, wn = (64, 32, 1) if pairs > 16 * num_experts else (32, 64, 2)
+        gu_n_blocks = (i_dim + bn - 1) // bn
+        dn_n_blocks = (h_dim + bn - 1) // bn
+        max_tiles = min(pairs, (pairs // bm) + min(pairs, num_experts))
         (sched,) = _tile_schedule_kernel()(
             inputs=[offsets],
             template=[
                 ("NUM_EXPERTS", num_experts),
                 ("M_PAIRS", pairs),
-                ("BM", 32),
+                ("BM", bm),
                 ("MAX_TILES", max_tiles),
             ],
             grid=(32, 1, 1),
@@ -2253,6 +2274,8 @@ def _compiled_moe_nax_grouped_fn(
             ("BITS", bits),
             ("N_TILES", it),
             ("K_TILES", ht),
+            ("BN", bn),
+            ("WN", wn),
         ]
         (gate_rot,) = _nax_grouped_single_mm_kernel()(
             inputs=[xh_gate, sched, gate_trellis, vtab, dtab],
@@ -2287,6 +2310,8 @@ def _compiled_moe_nax_grouped_fn(
                 ("BITS", bits),
                 ("N_TILES", ht),
                 ("K_TILES", it),
+                ("BN", bn),
+                ("WN", wn),
             ],
             grid=(dn_n_blocks * 128, max_tiles, 1),
             threadgroup=(128, 1, 1),
