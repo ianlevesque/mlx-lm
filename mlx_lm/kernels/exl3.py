@@ -2097,7 +2097,7 @@ def _compiled_moe_nax_grouped_fn(
         )
         return out
 
-    return run
+    return mx.compile(run)
 
 
 def _can_use_nax_grouped_moe(switch_glu, x: mx.array, indices: mx.array) -> bool:

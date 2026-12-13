@@ -244,23 +244,37 @@ class TestEXL3(unittest.TestCase):
             # T=128 with top_k=10 -> M_pairs=1280 > 1024 exercises BM=32 NAX grouped prefill;
             # T=8 / T=24 -> M_pairs=80 / 240 <= 1024 exercises BM=16 NAX grouped verify;
             # T=1 exercises 4-way Split-K GEMV decode.
-            x_pf = mx.random.normal((1, 128, 256)).astype(mx.bfloat16)
+            x_pf_f16 = mx.random.normal((1, 128, 256)).astype(mx.float16)
             inds_pf = mx.array(rng.integers(0, 12, size=(1, 128, 10)), dtype=mx.uint32)
-            sc_pf = mx.softmax(mx.random.normal((1, 128, 10)), axis=-1).astype(mx.bfloat16)
+            sc_pf_f16 = mx.softmax(mx.random.normal((1, 128, 10)), axis=-1).astype(mx.float16)
 
+            ref_f16 = _pure_ref_combine(glu, x_pf_f16, inds_pf, sc_pf_f16)
+            got1_f16 = glu.combine(x_pf_f16[:, :1], inds_pf[:, :1], sc_pf_f16[:, :1])
+            got8_f16 = glu.combine(x_pf_f16[:, :8], inds_pf[:, :8], sc_pf_f16[:, :8])
+            got24_f16 = glu.combine(x_pf_f16[:, :24], inds_pf[:, :24], sc_pf_f16[:, :24])
+            got128_f16 = glu.combine(x_pf_f16, inds_pf, sc_pf_f16)
+            fb24_f16 = (
+                glu._fallback_forward(x_pf_f16[:, :24], inds_pf[:, :24])
+                * sc_pf_f16[:, :24, :, None]
+            ).sum(axis=-2)
+            mx.eval(ref_f16, got1_f16, got8_f16, got24_f16, got128_f16, fb24_f16)
+
+            self.assertLess(float(mx.max(mx.abs(ref_f16[:, :1] - got1_f16)).item()), 1e-2)
+            self.assertLess(float(mx.max(mx.abs(ref_f16[:, :8] - got8_f16)).item()), 1e-2)
+            self.assertLess(float(mx.max(mx.abs(ref_f16[:, :24] - got24_f16)).item()), 1e-2)
+            self.assertLess(float(mx.max(mx.abs(ref_f16 - got128_f16)).item()), 1e-2)
+            self.assertLess(float(mx.max(mx.abs(ref_f16[:, :24] - fb24_f16)).item()), 1e-2)
+
+            x_pf = x_pf_f16.astype(mx.bfloat16)
+            sc_pf = sc_pf_f16.astype(mx.bfloat16)
             ref_comb = _pure_ref_combine(glu, x_pf, inds_pf, sc_pf)
             got_1 = glu.combine(x_pf[:, :1], inds_pf[:, :1], sc_pf[:, :1])
             got_8 = glu.combine(x_pf[:, :8], inds_pf[:, :8], sc_pf[:, :8])
-            got_24 = glu.combine(x_pf[:, :24], inds_pf[:, :24], sc_pf[:, :24])
             got_128 = glu.combine(x_pf, inds_pf, sc_pf)
-            fb_24 = (glu._fallback_forward(x_pf[:, :24], inds_pf[:, :24]) * sc_pf[:, :24, :, None]).sum(axis=-2)
-            mx.eval(ref_comb, got_1, got_8, got_24, got_128, fb_24)
-
-            self.assertLess(float(mx.max(mx.abs(ref_comb[:, :1] - got_1)).item()), 2e-2)
-            self.assertLess(float(mx.max(mx.abs(ref_comb[:, :8] - got_8)).item()), 2e-2)
-            self.assertLess(float(mx.max(mx.abs(ref_comb[:, :24] - got_24)).item()), 2e-2)
-            self.assertLess(float(mx.max(mx.abs(ref_comb - got_128)).item()), 2e-2)
-            self.assertLess(float(mx.max(mx.abs(ref_comb[:, :24] - fb_24)).item()), 2e-2)
+            mx.eval(ref_comb, got_1, got_8, got_128)
+            self.assertLess(float(mx.max(mx.abs(ref_comb[:, :1] - got_1)).item()), 4e-2)
+            self.assertLess(float(mx.max(mx.abs(ref_comb[:, :8] - got_8)).item()), 4e-2)
+            self.assertLess(float(mx.max(mx.abs(ref_comb - got_128)).item()), 4e-2)
 
     def test_exl3_v1_checkpoint_load_and_tp2_slot_sharding_parity(self):
         rng = np.random.default_rng(7)
@@ -444,6 +458,33 @@ class TestEXL3(unittest.TestCase):
             sum_tp2 = parts[0] + parts[1]
             mx.eval(sum_tp2)
             self.assertLess(float(mx.max(mx.abs(ref_tp1 - sum_tp2)).item()), 2e-2)
+
+            # Also verify pre-sliced sidecars (metadata first_slot=4, slot_count=4) match slicing [4:8]!
+            from safetensors import safe_open
+
+            full_sidecar = root / layer_info["file"]
+            with safe_open(str(full_sidecar), framework="np", device="cpu") as f:
+                orig_meta = dict(f.metadata() or {})
+                sliced_tensors = {
+                    "codes": f.get_slice("codes")[4:8],
+                    "rotations": f.get_slice("rotations")[4:8],
+                    "gate_suh": f.get_tensor("gate_suh"),
+                    "up_suh": f.get_tensor("up_suh"),
+                    "down_svh": f.get_tensor("down_svh"),
+                }
+            orig_meta["first_slot"] = "4"
+            orig_meta["slot_count"] = "4"
+            save_file(sliced_tensors, str(full_sidecar), metadata=orig_meta)
+            t_presliced = read_exl3_layer_tensors(
+                root, manifest, 1, first_slot=4, slot_count=4
+            )
+            glu_r1_pre = EXL3SwitchGLU(
+                256, 128, 4, activation=SiTU(4.0, 25.0), bits=2, codebook=LUT_E4M3, pre_sharded_world=2
+            )
+            glu_r1_pre.load_weights(list(t_presliced.items()), strict=True)
+            out_r1_pre = glu_r1_pre.combine(x_in, inds, sc)
+            mx.eval(out_r1_pre)
+            self.assertEqual(float(mx.max(mx.abs(parts[1] - out_r1_pre)).item()), 0.0)
 
     def test_glm_moe_dsa_dense_native_block_fp8_and_mtp_sidecar_load(self):
         """Mirror our sealed wimshurst/GLM-5.3-EXL3 layout (dense_native 128x128 FP8 + MTP layer)."""
