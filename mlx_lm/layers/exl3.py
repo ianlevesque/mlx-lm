@@ -688,6 +688,9 @@ def dequantize_exl3_dense_weights(
             consumed_inv.add(inv_key)
         else:
             out[k] = v
+    stray_inv = [k for k in weights if k.endswith(inv_suffix) and k not in consumed_inv]
+    if stray_inv:
+        raise ValueError(f"Unpaired EXL3 dense_native weight_scale_inv tensors: {stray_inv[:4]}")
     return out
 
 

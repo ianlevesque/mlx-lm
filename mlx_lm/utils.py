@@ -389,6 +389,7 @@ def load_model(
     trust_remote_code: bool = False,
     *,
     tensor_group: Optional[mx.distributed.Group] = None,
+    pipeline_range: Optional[Tuple[int, int]] = None,
 ) -> Tuple[nn.Module, dict]:
     """
     Load and initialize the model from a given path.
@@ -532,6 +533,7 @@ def load_model(
                 quantization_config,
                 load_sidecars=bool(weight_files) or strict,
                 tensor_group=tensor_group,
+                pipeline_range=pipeline_range,
             )
         elif quant_method == "mxfp4":
             quantization = {"group_size": 32, "bits": 4, "mode": "mxfp4"}
@@ -901,10 +903,12 @@ def sharded_load(
             pipeline_group = mx.distributed.init()
 
     # If pipelining then figure out which files we need for the local shard
+    pipeline_range: Optional[Tuple[int, int]] = None
     if pipeline_group is not None:
         num_layers = len(model.model.layers)
         model.model.pipeline(pipeline_group)
         start, end = model.model.start_idx, model.model.end_idx
+        pipeline_range = (start, end)
 
         # Figure out which files we need for the local shard
         with open(model_path / "model.safetensors.index.json", "r") as fid:
@@ -953,6 +957,7 @@ def sharded_load(
         strict=False,
         trust_remote_code=trust_remote_code,
         tensor_group=tensor_group,
+        pipeline_range=pipeline_range,
     )
     if tensor_group is not None:
         model.shard(tensor_group)

@@ -167,14 +167,23 @@ class TestEXL3(unittest.TestCase):
         lin.svh = mx.array(rng.uniform(0.05, 0.15, size=(128,)).astype(np.float16))
         lin.bias = mx.array(rng.normal(0, 0.02, size=(128,)).astype(np.float16))
 
-        # Compare M=1 / M=8 GEMV against M=32 prefill path on identical leading rows
-        x32 = mx.random.normal((1, 32, 256)).astype(mx.bfloat16)
+        # Compare M=1 / M=8 GEMV against M=32 prefill path on identical leading rows.
+        # Test both float16 (tight 5e-3 bound) and bfloat16 (where 1 ULP at |y|~5 is 0.03125).
+        x32_f16 = mx.random.normal((1, 32, 256)).astype(mx.float16)
+        y32_f16 = lin(x32_f16)
+        y1_f16 = lin(x32_f16[:, :1, :])
+        y8_f16 = lin(x32_f16[:, :8, :])
+        mx.eval(y32_f16, y1_f16, y8_f16)
+        self.assertLess(float(mx.max(mx.abs(y32_f16[:, :1, :] - y1_f16)).item()), 5e-3)
+        self.assertLess(float(mx.max(mx.abs(y32_f16[:, :8, :] - y8_f16)).item()), 5e-3)
+
+        x32 = x32_f16.astype(mx.bfloat16)
         y32 = lin(x32)
         y1 = lin(x32[:, :1, :])
         y8 = lin(x32[:, :8, :])
         mx.eval(y32, y1, y8)
-        self.assertLess(float(mx.max(mx.abs(y32[:, :1, :] - y1)).item()), 2e-2)
-        self.assertLess(float(mx.max(mx.abs(y32[:, :8, :] - y8)).item()), 2e-2)
+        self.assertLess(float(mx.max(mx.abs(y32[:, :1, :] - y1)).item()), 4e-2)
+        self.assertLess(float(mx.max(mx.abs(y32[:, :8, :] - y8)).item()), 4e-2)
 
         for act in (SwiGLU(), SiTU(4.0, 25.0)):
             glu = EXL3SwitchGLU(256, 256, 6, activation=act, bits=2, codebook=LUT_E4M3)
@@ -388,6 +397,149 @@ class TestEXL3(unittest.TestCase):
             sum_tp2 = parts[0] + parts[1]
             mx.eval(sum_tp2)
             self.assertLess(float(mx.max(mx.abs(ref_tp1 - sum_tp2)).item()), 2e-2)
+
+    def test_glm_moe_dsa_dense_native_block_fp8_and_mtp_sidecar_load(self):
+        """Mirror our sealed wimshurst/GLM-5.3-EXL3 layout (dense_native 128x128 FP8 + MTP layer)."""
+        rng = np.random.default_rng(19)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = {
+                "model_type": "glm_moe_dsa",
+                "vocab_size": 256,
+                "hidden_size": 256,
+                "intermediate_size": 256,
+                "moe_intermediate_size": 256,
+                "num_hidden_layers": 2,
+                "num_nextn_predict_layers": 1,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "n_shared_experts": 1,
+                "n_routed_experts": 4,
+                "routed_scaling_factor": 2.5,
+                "kv_lora_rank": 128,
+                "q_lora_rank": 128,
+                "qk_rope_head_dim": 16,
+                "v_head_dim": 32,
+                "qk_nope_head_dim": 32,
+                "index_head_dim": 64,
+                "index_n_heads": 4,
+                "index_topk": 16,
+                "indexer_rope_interleave": True,
+                "indexer_types": ["full", "shared"],
+                "topk_method": "noaux_tc",
+                "scoring_func": "sigmoid",
+                "norm_topk_prob": True,
+                "n_group": 1,
+                "topk_group": 1,
+                "num_experts_per_tok": 2,
+                "moe_layer_freq": 1,
+                "first_k_dense_replace": 1,
+                "max_position_embeddings": 1024,
+                "rms_norm_eps": 1e-5,
+                "attention_bias": False,
+                "rope_parameters": {"rope_theta": 1000000.0, "rope_type": "default"},
+                "quantization_config": {
+                    "quant_method": "exl3",
+                    "producer": {"name": "modelopt", "version": "wimshurst-exl3-v1"},
+                    "exl3": {"manifest": "exl3-manifest.json", "codec": "EXL3_K2_LUT_E4M3"},
+                    "dense_native": True,
+                    "dense_quantization_config": {
+                        "quant_method": "fp8",
+                        "fmt": "e4m3",
+                        "activation_scheme": "dynamic",
+                        "weight_block_size": [128, 128],
+                    },
+                },
+            }
+            (root / "config.json").write_text(json.dumps(cfg, indent=2))
+            # Layer 1 is the active MoE layer; layer 2 is the MTP NextN sidecar (ignored cleanly).
+            l1 = _write_exl3_layer_sidecar(root, 1, 4, 256, 256, rng, bits=2)
+            l2 = _write_exl3_layer_sidecar(root, 2, 4, 256, 256, rng, bits=2)
+            manifest_raw = {
+                "kind": "exl3-manifest",
+                "schema": "exl3-v1",
+                "codebook": "lut_e4m3",
+                "geometry": {
+                    "num_experts": 4,
+                    "hidden_size": 256,
+                    "intermediate_size": 256,
+                    "slot_channels": 32,
+                    "num_slots": 8,
+                    "moe_layer_indices": [1, 2],
+                },
+                "rates": {"structure": "uniform", "bits": 2},
+                "hadamard": {
+                    "intermediate_hadamard": False,
+                    "per_expert_input_rotations": True,
+                },
+                "layout": {
+                    "row_alignment": 4096,
+                    "extent_alignment_slots": 2,
+                    "extent_barriers": [],
+                },
+                "layers": {"1": l1, "2": l2},
+            }
+            (root / "exl3-manifest.json").write_text(json.dumps(manifest_raw, indent=2))
+
+            from mlx.utils import tree_flatten
+            from mlx_lm.models.glm_moe_dsa import Model as GlmModel, ModelArgs as GlmArgs
+
+            tmpl = GlmModel(GlmArgs.from_dict(cfg))
+            mx.eval(tmpl.parameters())
+            main_tensors = {}
+            for k, v in tree_flatten(tmpl.parameters()):
+                if ".switch_mlp." in k:
+                    continue
+                arr_np = np.asarray(v.astype(mx.float32))
+                if (
+                    k.startswith("model.layers.")
+                    and k.endswith(".weight")
+                    and arr_np.ndim == 2
+                    and arr_np.shape[0] >= 128
+                    and arr_np.shape[1] >= 128
+                    and ".mlp.gate." not in k
+                ):
+                    m, n = arr_np.shape
+                    br, bc = (m + 127) // 128, (n + 127) // 128
+                    scales = np.full((br, bc), 0.02, dtype=np.float32)
+                    q = np.clip(arr_np / 0.02, -448.0, 448.0)
+                    main_tensors[k] = _float32_to_e4m3_u8_np(q)
+                    main_tensors[k + "_scale_inv"] = scales
+                else:
+                    main_tensors[k] = arr_np.astype(
+                        np.float32 if "e_score_correction_bias" in k else np.float16
+                    )
+
+            for l_idx in (0, 1):
+                ap = f"model.layers.{l_idx}.self_attn"
+                eq = main_tensors.pop(f"{ap}.embed_q.weight")
+                uo = main_tensors.pop(f"{ap}.unembed_out.weight")
+                kv_b = np.concatenate([np.swapaxes(eq, -1, -2), uo], axis=1).reshape(4 * 64, 128)
+                main_tensors[f"{ap}.kv_b_proj.weight"] = kv_b.astype(np.float16)
+
+            # Include MTP NextN layer 2 dense tensors (block-FP8 + BF16) to verify sanitize drops them cleanly.
+            main_tensors["model.layers.2.eh_proj.weight"] = np.zeros((256, 512), dtype=np.float16)
+            main_tensors["model.layers.2.mlp.shared_experts.down_proj.weight"] = _float32_to_e4m3_u8_np(
+                np.zeros((256, 256), dtype=np.float32)
+            )
+            main_tensors["model.layers.2.mlp.shared_experts.down_proj.weight_scale_inv"] = np.ones(
+                (2, 2), dtype=np.float32
+            )
+
+            save_file(main_tensors, str(root / "model-00001-of-00001.safetensors"))
+
+            loaded_tp1, _ = load_model(root, strict=True)
+            self.assertIsInstance(loaded_tp1.model.layers[1].mlp.switch_mlp, EXL3SwitchGLU)
+            toks = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+            y_tp1 = loaded_tp1(toks)
+            mx.eval(y_tp1)
+            self.assertEqual(y_tp1.shape, (1, 4, 256))
+
+            # Also verify load_model(..., tensor_group=_FakeGroup(rank, 2)) pre-shards EXL3SwitchGLU slots!
+            loaded_r0, _ = load_model(root, strict=True, tensor_group=_FakeGroup(0, 2))
+            self.assertEqual(
+                loaded_r0.model.layers[1].mlp.switch_mlp.gate_proj.output_dims, 128
+            )
 
 
 if __name__ == "__main__":
