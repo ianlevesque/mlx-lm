@@ -258,7 +258,9 @@ def _unpack_cyclic_states_mlx(packed: mx.array, bits: int) -> mx.array:
     shifts_16 = mx.arange(15, -1, -1, dtype=mx.uint32)
     # [W, 16, bits, 16] -> [W, 16, 16*bits] -> [W, 16, 16, bits]
     bitstream = ((flat_u16[..., None] >> shifts_16) & 1).reshape(-1, 16, 16, bits)
-    sym_weights = (1 << mx.arange(bits - 1, -1, -1, dtype=mx.uint32))
+    sym_weights = mx.array(1, dtype=mx.uint32) << mx.arange(
+        bits - 1, -1, -1, dtype=mx.uint32
+    )
     edges = (bitstream * sym_weights).sum(axis=-1).reshape(-1, 256)  # [W, 256] uint32
 
     lags = (16 + bits - 1) // bits
@@ -1006,8 +1008,8 @@ def exl3_linear_forward(
             y = y + bias.astype(out_dtype)
         return y.reshape(*orig_shape[:-1], out_features)
 
-    # Prefill / CPU path
-    compute_dtype = out_dtype if out_dtype in (mx.float16, mx.bfloat16) else mx.float32
+    # Prefill / CPU path: use float16 rotated boundary precision (matching B12X rotation_dtype=float16)
+    compute_dtype = mx.float16 if out_dtype in (mx.float16, mx.bfloat16) else mx.float32
     xh = hadamard_128(x2d.astype(mx.float32) * suh.astype(mx.float32)).astype(compute_dtype)
     chunk_tiles = max(8, prefill_chunk_n // 16)
     if nt <= chunk_tiles:
@@ -1117,8 +1119,8 @@ def exl3_switch_linear_forward(
             y = y + mx.expand_dims(bias[indices].astype(out_dtype), -2)
         return y
 
-    # Prefill / CPU path using unique active experts + mx.gather_mm (M5 NAX on GPU)
-    compute_dtype = out_dtype if out_dtype in (mx.float16, mx.bfloat16) else mx.float32
+    # Prefill / CPU path using unique active experts + mx.gather_mm (float16 rotated boundary on M5 NAX)
+    compute_dtype = mx.float16 if out_dtype in (mx.float16, mx.bfloat16) else mx.float32
     xh = hadamard_128(
         x_flat.astype(mx.float32) * suh[idx_flat].astype(mx.float32)
     ).astype(compute_dtype)
