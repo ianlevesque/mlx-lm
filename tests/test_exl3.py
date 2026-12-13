@@ -167,17 +167,31 @@ class TestEXL3(unittest.TestCase):
         lin.svh = mx.array(rng.uniform(0.05, 0.15, size=(128,)).astype(np.float16))
         lin.bias = mx.array(rng.normal(0, 0.02, size=(128,)).astype(np.float16))
 
-        # Compare M=1 / M=8 GEMV against M=32 prefill path on identical leading rows.
+        # Compare M=1 / M=8 GEMV and M=32 / M=96 NAX prefill against exact pure-MLX reconstruction.
         # At |y| in [8, 16), 1 float16 ULP is 2^-7 = 0.0078125 (< 1e-2) and 1 bfloat16 ULP is 2^-4..2^-5 (< 4e-2).
-        x32_f16 = mx.random.normal((1, 32, 256)).astype(mx.float16)
-        y32_f16 = lin(x32_f16)
-        y1_f16 = lin(x32_f16[:, :1, :])
-        y8_f16 = lin(x32_f16[:, :8, :])
-        mx.eval(y32_f16, y1_f16, y8_f16)
-        self.assertLess(float(mx.max(mx.abs(y32_f16[:, :1, :] - y1_f16)).item()), 1e-2)
-        self.assertLess(float(mx.max(mx.abs(y32_f16[:, :8, :] - y8_f16)).item()), 1e-2)
+        x96_f16 = mx.random.normal((1, 96, 256)).astype(mx.float16)
+        w_lin_ref = _reconstruct_rotated_mlx(
+            lin.trellis, bits=2, codebook=LUT_E4M3, out_dtype=mx.float16
+        )
+        xh_ref = hadamard_128(x96_f16.astype(mx.float32) * lin.suh.astype(mx.float32)).astype(
+            mx.float16
+        )
+        y96_ref_f16 = (
+            hadamard_128((xh_ref @ w_lin_ref.T).astype(mx.float32)) * lin.svh.astype(mx.float32)
+            + lin.bias.astype(mx.float32)
+        ).astype(mx.float16)
 
-        x32 = x32_f16.astype(mx.bfloat16)
+        y96_f16 = lin(x96_f16)
+        y32_f16 = lin(x96_f16[:, :32, :])
+        y1_f16 = lin(x96_f16[:, :1, :])
+        y8_f16 = lin(x96_f16[:, :8, :])
+        mx.eval(y96_ref_f16, y96_f16, y32_f16, y1_f16, y8_f16)
+        self.assertLess(float(mx.max(mx.abs(y96_ref_f16 - y96_f16)).item()), 1e-2)
+        self.assertLess(float(mx.max(mx.abs(y96_ref_f16[:, :32, :] - y32_f16)).item()), 1e-2)
+        self.assertLess(float(mx.max(mx.abs(y96_ref_f16[:, :1, :] - y1_f16)).item()), 1e-2)
+        self.assertLess(float(mx.max(mx.abs(y96_ref_f16[:, :8, :] - y8_f16)).item()), 1e-2)
+
+        x32 = x96_f16[:, :32, :].astype(mx.bfloat16)
         y32 = lin(x32)
         y1 = lin(x32[:, :1, :])
         y8 = lin(x32[:, :8, :])
@@ -185,35 +199,68 @@ class TestEXL3(unittest.TestCase):
         self.assertLess(float(mx.max(mx.abs(y32[:, :1, :] - y1)).item()), 4e-2)
         self.assertLess(float(mx.max(mx.abs(y32[:, :8, :] - y8)).item()), 4e-2)
 
+        def _pure_ref_combine(glu_mod, x_in, inds_in, sc_in):
+            wg = _reconstruct_rotated_mlx(
+                glu_mod.gate_proj.trellis, bits=2, codebook=LUT_E4M3, out_dtype=mx.float32
+            )
+            wu = _reconstruct_rotated_mlx(
+                glu_mod.up_proj.trellis, bits=2, codebook=LUT_E4M3, out_dtype=mx.float32
+            )
+            wd = _reconstruct_rotated_mlx(
+                glu_mod.down_proj.trellis, bits=2, codebook=LUT_E4M3, out_dtype=mx.float32
+            )
+            t_len = x_in.shape[1]
+            tk = inds_in.shape[2]
+            xf = x_in.reshape(t_len, 1, 256).astype(mx.float32)
+            idx_f = inds_in.reshape(-1)
+            xg = hadamard_128(mx.broadcast_to(xf, (t_len, tk, 256)).reshape(-1, 256) * glu_mod.gate_proj.suh[idx_f].astype(mx.float32))
+            xu = hadamard_128(mx.broadcast_to(xf, (t_len, tk, 256)).reshape(-1, 256) * glu_mod.up_proj.suh[idx_f].astype(mx.float32))
+            gr = mx.gather_mm(xg[:, None, :], wg.swapaxes(-1, -2), rhs_indices=idx_f).squeeze(1)
+            ur = mx.gather_mm(xu[:, None, :], wu.swapaxes(-1, -2), rhs_indices=idx_f).squeeze(1)
+            g_val = hadamard_128(gr) * glu_mod.gate_proj.svh[idx_f].astype(mx.float32)
+            u_val = hadamard_128(ur) * glu_mod.up_proj.svh[idx_f].astype(mx.float32)
+            mid = glu_mod.activation(u_val, g_val)
+            hr = hadamard_128(mid * glu_mod.down_proj.suh[idx_f].astype(mx.float32))
+            yr = mx.gather_mm(hr[:, None, :], wd.swapaxes(-1, -2), rhs_indices=idx_f).squeeze(1)
+            y_slot = (hadamard_128(yr) * glu_mod.down_proj.svh[idx_f].astype(mx.float32)).reshape(
+                1, t_len, tk, 256
+            )
+            return (y_slot * sc_in.astype(mx.float32)[..., None]).sum(axis=-2).astype(x_in.dtype)
+
         for act in (SwiGLU(), SiTU(4.0, 25.0)):
-            glu = EXL3SwitchGLU(256, 256, 6, activation=act, bits=2, codebook=LUT_E4M3)
+            glu = EXL3SwitchGLU(256, 256, 12, activation=act, bits=2, codebook=LUT_E4M3)
             for proj in (glu.gate_proj, glu.up_proj, glu.down_proj):
                 nt, kt = proj.output_dims // 16, proj.input_dims // 16
                 proj.trellis = mx.array(
                     _pack_native_tiles_np(
-                        rng.integers(0, 4, size=(6 * nt * kt, 256), dtype=np.uint8), 2
-                    ).reshape(6, nt, kt, 32)
+                        rng.integers(0, 4, size=(12 * nt * kt, 256), dtype=np.uint8), 2
+                    ).reshape(12, nt, kt, 32)
                 )
-                proj.suh = mx.array(rng.choice([-1.0, 1.0], size=(6, proj.input_dims)).astype(np.float16))
+                proj.suh = mx.array(rng.choice([-1.0, 1.0], size=(12, proj.input_dims)).astype(np.float16))
                 proj.svh = mx.array(
-                    rng.uniform(0.03, 0.09, size=(6, proj.output_dims)).astype(np.float16)
+                    rng.uniform(0.03, 0.09, size=(12, proj.output_dims)).astype(np.float16)
                 )
 
-            x_pf = mx.random.normal((1, 24, 256)).astype(mx.bfloat16)
-            inds_pf = mx.array(rng.integers(0, 6, size=(1, 24, 2)), dtype=mx.uint32)
-            sc_pf = mx.softmax(mx.random.normal((1, 24, 2)), axis=-1).astype(mx.bfloat16)
+            # T=128 with top_k=10 -> M_pairs=1280 > 1024 exercises BM=32 NAX grouped prefill;
+            # T=8 / T=24 -> M_pairs=80 / 240 <= 1024 exercises BM=16 NAX grouped verify;
+            # T=1 exercises 4-way Split-K GEMV decode.
+            x_pf = mx.random.normal((1, 128, 256)).astype(mx.bfloat16)
+            inds_pf = mx.array(rng.integers(0, 12, size=(1, 128, 10)), dtype=mx.uint32)
+            sc_pf = mx.softmax(mx.random.normal((1, 128, 10)), axis=-1).astype(mx.bfloat16)
 
-            ref_all = glu._fallback_forward(x_pf, inds_pf)
-            ref_comb = (ref_all * sc_pf[..., None]).sum(axis=-2)
-
+            ref_comb = _pure_ref_combine(glu, x_pf, inds_pf, sc_pf)
             got_1 = glu.combine(x_pf[:, :1], inds_pf[:, :1], sc_pf[:, :1])
             got_8 = glu.combine(x_pf[:, :8], inds_pf[:, :8], sc_pf[:, :8])
-            got_24 = glu.combine(x_pf, inds_pf, sc_pf)
-            mx.eval(ref_comb, got_1, got_8, got_24)
+            got_24 = glu.combine(x_pf[:, :24], inds_pf[:, :24], sc_pf[:, :24])
+            got_128 = glu.combine(x_pf, inds_pf, sc_pf)
+            fb_24 = (glu._fallback_forward(x_pf[:, :24], inds_pf[:, :24]) * sc_pf[:, :24, :, None]).sum(axis=-2)
+            mx.eval(ref_comb, got_1, got_8, got_24, got_128, fb_24)
 
             self.assertLess(float(mx.max(mx.abs(ref_comb[:, :1] - got_1)).item()), 2e-2)
             self.assertLess(float(mx.max(mx.abs(ref_comb[:, :8] - got_8)).item()), 2e-2)
-            self.assertEqual(float(mx.max(mx.abs(ref_comb - got_24)).item()), 0.0)
+            self.assertLess(float(mx.max(mx.abs(ref_comb[:, :24] - got_24)).item()), 2e-2)
+            self.assertLess(float(mx.max(mx.abs(ref_comb - got_128)).item()), 2e-2)
+            self.assertLess(float(mx.max(mx.abs(ref_comb[:, :24] - fb_24)).item()), 2e-2)
 
     def test_exl3_v1_checkpoint_load_and_tp2_slot_sharding_parity(self):
         rng = np.random.default_rng(7)

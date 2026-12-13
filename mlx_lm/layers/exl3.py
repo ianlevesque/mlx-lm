@@ -285,8 +285,17 @@ def read_exl3_layer_tensors(
             raise ValueError(
                 f"{layer_file}: expected schema={EXL3_SCHEMA!r}, got {meta.get('schema')!r}"
             )
-        codes_u8 = f.get_slice("codes")[first_slot:end_slot]
-        rotations_np = f.get_slice("rotations")[first_slot:end_slot]
+        file_first_slot = int(meta.get("first_slot", "0"))
+        file_slot_count = int(meta.get("slot_count", str(manifest.num_slots - file_first_slot)))
+        rel_first = first_slot - file_first_slot
+        rel_end = rel_first + slot_count
+        if rel_first < 0 or rel_end > file_slot_count:
+            raise ValueError(
+                f"{layer_file}: requested slot extent [{first_slot}, {end_slot}) "
+                f"outside file slice [{file_first_slot}, {file_first_slot + file_slot_count})"
+            )
+        codes_u8 = f.get_slice("codes")[rel_first:rel_end]
+        rotations_np = f.get_slice("rotations")[rel_first:rel_end]
         gate_suh_np = f.get_tensor("gate_suh")
         up_suh_np = f.get_tensor("up_suh")
         down_svh_np = f.get_tensor("down_svh")

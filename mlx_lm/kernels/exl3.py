@@ -11,6 +11,10 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_lm.kernels.common import scalar
+from mlx_lm.kernels.sparse_attention import (
+    TENSOR_OPS as _SMLA_TENSOR_OPS,
+    is_available as _smla_is_available,
+)
 
 __all__ = [
     "CODEBOOK_IDS",
@@ -371,15 +375,24 @@ inline uint lut_e4m3_perm12(uint16_t cw) {
 }
 
 template <int CODEBOOK, int BITS>
-inline float decode_trellis_val(
+inline half decode_trellis_half(
     uint16_t cw,
     const threadgroup half* vtab_tg,
     const device half* dtab
 ) {
     if (CODEBOOK == 0) {
-        return float(vtab_tg[lut_e4m3_perm12<BITS>(cw)]);
+        return vtab_tg[lut_e4m3_perm12<BITS>(cw)];
     }
-    return float(dtab[uint(cw)]);
+    return dtab[uint(cw)];
+}
+
+template <int CODEBOOK, int BITS>
+inline float decode_trellis_val(
+    uint16_t cw,
+    const threadgroup half* vtab_tg,
+    const device half* dtab
+) {
+    return float(decode_trellis_half<CODEBOOK, BITS>(cw, vtab_tg, dtab));
 }
 
 template <int ACT>
@@ -729,7 +742,8 @@ _PRE_HAD_SINGLE_SOURCE = """
     uint blk = threadgroup_position_in_grid.x;
     uint slot = threadgroup_position_in_grid.y;
 
-    uint tok = INDEXED ? (slot / uint(TOP_K)) : slot;
+    uint orig_slot = SORTED ? uint(order[slot]) : slot;
+    uint tok = INDEXED ? (orig_slot / uint(TOP_K)) : orig_slot;
     uint expert = INDEXED ? uint(inds[slot]) : 0u;
     size_t col = size_t(blk) * 128u + size_t(lane) * 4u;
     size_t x_off = size_t(tok) * size_t(K_DIM) + col;
@@ -748,9 +762,469 @@ _PRE_HAD_SINGLE_SOURCE = """
     }
 """
 
+_EXPERT_OFFSETS_SOURCE = """
+    uint g = thread_position_in_grid.x;
+    if (g >= uint(NUM_EXPERTS)) {
+        return;
+    }
+    uint lo = 0u;
+    uint hi = uint(M_PAIRS);
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1;
+        if (uint(sorted_inds[mid]) < g) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    offsets[g] = int(lo);
+"""
+
+_MOE_PRE_HAD_DUAL_SORTED_SOURCE = """
+    uint lane = thread_index_in_simdgroup;
+    uint blk = threadgroup_position_in_grid.x;
+    uint s_row = threadgroup_position_in_grid.y;
+
+    uint orig_slot = uint(order[s_row]);
+    uint tok = orig_slot / uint(TOP_K);
+    uint expert = uint(sorted_inds[s_row]);
+    size_t col = size_t(blk) * 128u + size_t(lane) * 4u;
+    size_t x_off = size_t(tok) * size_t(H) + col;
+    size_t s_off = size_t(expert) * size_t(H) + col;
+    size_t o_off = size_t(s_row) * size_t(H) + col;
+
+    float x0 = float(x[x_off + 0u]);
+    float x1 = float(x[x_off + 1u]);
+    float x2 = float(x[x_off + 2u]);
+    float x3 = float(x[x_off + 3u]);
+
+    float vg[4] = {
+        x0 * float(gate_suh[s_off + 0u]),
+        x1 * float(gate_suh[s_off + 1u]),
+        x2 * float(gate_suh[s_off + 2u]),
+        x3 * float(gate_suh[s_off + 3u])
+    };
+    had128_simd(vg, lane);
+    for (uint i = 0; i < 4u; ++i) {
+        xh_gate[o_off + i] = half(vg[i]);
+    }
+
+    float vu[4] = {
+        x0 * float(up_suh[s_off + 0u]),
+        x1 * float(up_suh[s_off + 1u]),
+        x2 * float(up_suh[s_off + 2u]),
+        x3 * float(up_suh[s_off + 3u])
+    };
+    had128_simd(vu, lane);
+    for (uint i = 0; i < 4u; ++i) {
+        xh_up[o_off + i] = half(vu[i]);
+    }
+"""
+
+_POST_HAD_COMBINE_SORTED_SOURCE = """
+    uint lane = thread_index_in_simdgroup;
+    uint blk = threadgroup_position_in_grid.x;
+    uint row = threadgroup_position_in_grid.y;
+
+    size_t col = size_t(blk) * 128u + size_t(lane) * 4u;
+    if (COMBINE) {
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint k = 0; k < uint(TOP_K); ++k) {
+            uint orig_slot = row * uint(TOP_K) + k;
+            uint s_row = uint(inv_order[orig_slot]);
+            uint expert = uint(inds[orig_slot]);
+            float w = float(scores[orig_slot]);
+            size_t r_off = size_t(s_row) * size_t(N_DIM) + col;
+            size_t s_off = size_t(expert) * size_t(N_DIM) + col;
+            float vy[4] = {y_rot[r_off + 0u], y_rot[r_off + 1u], y_rot[r_off + 2u], y_rot[r_off + 3u]};
+            had128_simd(vy, lane);
+            for (uint i = 0; i < 4u; ++i) {
+                acc[i] += w * (vy[i] * float(svh[s_off + i]));
+            }
+        }
+        size_t o_off = size_t(row) * size_t(N_DIM) + col;
+        for (uint i = 0; i < 4u; ++i) {
+            out[o_off + i] = static_cast<OUT_T>(acc[i]);
+        }
+    } else {
+        uint orig_slot = row;
+        uint s_row = SORTED ? uint(inv_order[orig_slot]) : orig_slot;
+        uint expert = INDEXED ? uint(inds[orig_slot]) : 0u;
+        size_t r_off = size_t(s_row) * size_t(N_DIM) + col;
+        size_t o_off = size_t(orig_slot) * size_t(N_DIM) + col;
+        size_t s_off = size_t(expert) * size_t(N_DIM) + col;
+        float vy[4] = {y_rot[r_off + 0u], y_rot[r_off + 1u], y_rot[r_off + 2u], y_rot[r_off + 3u]};
+        had128_simd(vy, lane);
+        for (uint i = 0; i < 4u; ++i) {
+            out[o_off + i] = static_cast<OUT_T>(vy[i] * float(svh[s_off + i]));
+        }
+    }
+"""
+
+_NAX_METAL_HEADER = _METAL_HEADER + """
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+template <int BM>
+inline bool exl3_schedule_row_tile(
+    const device int* offsets,
+    int num_groups,
+    int M,
+    int tile,
+    uint simd_lane_id,
+    thread int& row,
+    thread int& group,
+    thread short& rows
+) {
+    int tiles_before = 0;
+    for (int e = 0; e < num_groups; e += 32) {
+        int g = e + int(simd_lane_id);
+        int start = M;
+        int end = M;
+        if (g < num_groups) {
+            start = offsets[g];
+            end = (g + 1 < num_groups) ? offsets[g + 1] : M;
+        }
+        int n = (end - start + BM - 1) / BM;
+        int tiles_through = tiles_before + simd_prefix_inclusive_sum(n);
+        ushort owner_lane = ushort(simd_sum(int(tiles_through <= tile)));
+        if (owner_lane < 32u) {
+            group = e + int(owner_lane);
+            row = simd_shuffle(start, owner_lane) +
+                (tile - simd_shuffle(tiles_through - n, owner_lane)) * BM;
+            rows = short(min(BM, simd_shuffle(end, owner_lane) - row));
+            return true;
+        }
+        tiles_before = simd_shuffle(tiles_through, ushort(31));
+    }
+    return false;
+}
+
+inline void exl3_nax_mma_16x32x16(
+    thread vec<float, 8>& c0,
+    thread vec<float, 8>& c1,
+    const thread vec<half, 8>& a,
+    const thread vec<half, 8>& b0,
+    const thread vec<half, 8>& b1
+) {
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 16, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto ca = op.template get_left_input_cooperative_tensor<half, half, float>();
+    auto cb = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto cc = op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(ca)>,
+        metal::remove_addrspace_t<decltype(cb)>,
+        float>();
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < 8; ++i) {
+        ca[i] = a[i];
+        cb[i] = b0[i];
+        cb[8 + i] = b1[i];
+        cc[i] = c0[i];
+        cc[8 + i] = c1[i];
+    }
+    op.run(ca, cb, cc);
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < 8; ++i) {
+        c0[i] = cc[i];
+        c1[i] = cc[8 + i];
+    }
+}
+"""
+
+_NAX_GROUPED_GATE_UP_MM_SOURCE = """
+    uint tid = thread_position_in_threadgroup.x;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+
+    int y_row = 0;
+    int group = 0;
+    short tgp_bm = 0;
+    if (!exl3_schedule_row_tile<BM>(
+            offsets, int(NUM_EXPERTS), int(M_PAIRS),
+            int(threadgroup_position_in_grid.y), lane,
+            y_row, group, tgp_bm)) {
+        return;
+    }
+
+    constexpr uint BK_PAD = 40u;
+    constexpr int TM = BM / 16;
+    constexpr uint WPT = uint(16 * BITS);
+    constexpr uint K_DIM = uint(K_TILES) * 16u;
+    constexpr uint N_DIM = uint(N_TILES) * 16u;
+
+    // >= 20.5 KiB (BM=16) / 23.0 KiB (BM=32) -> 2 TGs/core on M5 Ultra, zero spills.
+    threadgroup half vtab_tg[4096];
+    threadgroup half Ws_gate[64 * BK_PAD];
+    threadgroup half Ws_up[64 * BK_PAD];
+    threadgroup half Xs_gate[BM * BK_PAD];
+    threadgroup half Xs_up[BM * BK_PAD];
+
+    if (CODEBOOK == 0) {
+        for (uint i = tid; i < 4096u; i += 128u) {
+            vtab_tg[i] = vtab[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint side = sg >> 1;          // 0 = gate, 1 = up
+    uint col_sg = sg & 1u;        // 0 = cols 0..31, 1 = cols 32..63
+    uint sub_tid = tid & 63u;     // 0..63 within side
+    uint nt_base = threadgroup_position_in_grid.x * 4u;
+
+    short qid = short(lane >> 2);
+    short fm = ((qid & 4) | (short(lane >> 1) & 3));
+    short fn = ((qid & 2) | short(lane & 1u)) * 4;
+
+    uint r_col = lane & 3u;
+    uint n0 = 2u * (lane >> 3) + ((lane >> 2) & 1u);
+    uint ks[4] = {2u * r_col, 2u * r_col + 1u, 2u * r_col + 8u, 2u * r_col + 9u};
+
+    const device int16_t* my_trellis = (side == 0u) ? gate_trellis : up_trellis;
+    const device half* my_x = (side == 0u) ? xh_gate : xh_up;
+    threadgroup half* my_Ws = (side == 0u) ? Ws_gate : Ws_up;
+    threadgroup half* my_Xs = (side == 0u) ? Xs_gate : Xs_up;
+
+    vec<float, 8> c0[TM];
+    vec<float, 8> c1[TM];
+    for (int m = 0; m < TM; ++m) {
+        c0[m] = vec<float, 8>(0.0f);
+        c1[m] = vec<float, 8>(0.0f);
+    }
+
+    uint x_col4 = (sub_tid & 7u) * 4u;
+    uint x_r0 = sub_tid >> 3;
+
+    for (uint kt_base = 0u; kt_base < uint(K_TILES); kt_base += 2u) {
+        size_t k_off = size_t(kt_base) * 16u + size_t(x_col4);
+        for (uint r = x_r0; r < uint(BM); r += 8u) {
+            vec<half, 4> xv = (int(r) < int(tgp_bm))
+                ? *reinterpret_cast<const device vec<half, 4>*>(
+                      my_x + size_t(y_row + int(r)) * size_t(K_DIM) + k_off)
+                : vec<half, 4>(half(0.0f));
+            *reinterpret_cast<threadgroup vec<half, 4>*>(
+                my_Xs + r * BK_PAD + x_col4) = xv;
+        }
+
+        for (uint idx = col_sg; idx < 8u; idx += 2u) {
+            uint nl = idx >> 1;
+            uint kl = idx & 1u;
+            uint nt = nt_base + nl;
+            uint kt = kt_base + kl;
+            threadgroup half* ws_tile = my_Ws + (nl * 16u) * BK_PAD + kl * 16u;
+            if (nt < uint(N_TILES) && kt < uint(K_TILES)) {
+                size_t tile_idx = (size_t(group) * size_t(N_TILES) + size_t(nt)) * size_t(K_TILES) + size_t(kt);
+                uint16_t st[8];
+                unpack_states8<BITS>(my_trellis + tile_idx * size_t(WPT), lane, st);
+                for (int j = 0; j < 4; ++j) {
+                    ws_tile[n0 * BK_PAD + ks[j]] =
+                        decode_trellis_half<CODEBOOK, BITS>(st[j], vtab_tg, dtab);
+                    ws_tile[(n0 + 8u) * BK_PAD + ks[j]] =
+                        decode_trellis_half<CODEBOOK, BITS>(st[j + 4], vtab_tg, dtab);
+                }
+            } else {
+                for (int j = 0; j < 4; ++j) {
+                    ws_tile[n0 * BK_PAD + ks[j]] = half(0.0f);
+                    ws_tile[(n0 + 8u) * BK_PAD + ks[j]] = half(0.0f);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint sg_n = col_sg * 32u;
+        for (uint kl = 0u; kl < 2u; ++kl) {
+            uint k_sub = kl * 16u + uint(fn);
+            const threadgroup half* p0 = my_Ws + (sg_n + uint(fm)) * BK_PAD + k_sub;
+            const threadgroup half* p1 = p0 + 16u * BK_PAD;
+            vec<half, 4> b0_lo = *reinterpret_cast<const threadgroup vec<half, 4>*>(p0);
+            vec<half, 4> b0_hi = *reinterpret_cast<const threadgroup vec<half, 4>*>(p0 + 8u * BK_PAD);
+            vec<half, 4> b1_lo = *reinterpret_cast<const threadgroup vec<half, 4>*>(p1);
+            vec<half, 4> b1_hi = *reinterpret_cast<const threadgroup vec<half, 4>*>(p1 + 8u * BK_PAD);
+            vec<half, 8> b0 = vec<half, 8>(b0_lo[0], b0_lo[1], b0_lo[2], b0_lo[3],
+                                           b0_hi[0], b0_hi[1], b0_hi[2], b0_hi[3]);
+            vec<half, 8> b1 = vec<half, 8>(b1_lo[0], b1_lo[1], b1_lo[2], b1_lo[3],
+                                           b1_hi[0], b1_hi[1], b1_hi[2], b1_hi[3]);
+            for (int m = 0; m < TM; ++m) {
+                if (m * 16 < int(tgp_bm)) {
+                    const threadgroup half* xp = my_Xs + (uint(m * 16) + uint(fm)) * BK_PAD + k_sub;
+                    vec<half, 4> a_lo = *reinterpret_cast<const threadgroup vec<half, 4>*>(xp);
+                    vec<half, 4> a_hi = *reinterpret_cast<const threadgroup vec<half, 4>*>(xp + 8u * BK_PAD);
+                    vec<half, 8> a = vec<half, 8>(a_lo[0], a_lo[1], a_lo[2], a_lo[3],
+                                                  a_hi[0], a_hi[1], a_hi[2], a_hi[3]);
+                    exl3_nax_mma_16x32x16(c0[m], c1[m], a, b0, b1);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device float* my_out = (side == 0u) ? gate_rot : up_rot;
+    uint out_col0 = nt_base * 16u + col_sg * 32u + uint(fn);
+    uint out_col1 = out_col0 + 16u;
+    for (int m = 0; m < TM; ++m) {
+        for (int ri = 0; ri < 2; ++ri) {
+            int r_local = m * 16 + int(fm) + ri * 8;
+            if (r_local < int(tgp_bm)) {
+                device float* row_ptr = my_out + size_t(y_row + r_local) * size_t(N_DIM);
+                if (out_col0 + 4u <= N_DIM) {
+                    *reinterpret_cast<device vec<float, 4>*>(row_ptr + out_col0) =
+                        vec<float, 4>(c0[m][ri * 4 + 0], c0[m][ri * 4 + 1],
+                                      c0[m][ri * 4 + 2], c0[m][ri * 4 + 3]);
+                }
+                if (out_col1 + 4u <= N_DIM) {
+                    *reinterpret_cast<device vec<float, 4>*>(row_ptr + out_col1) =
+                        vec<float, 4>(c1[m][ri * 4 + 0], c1[m][ri * 4 + 1],
+                                      c1[m][ri * 4 + 2], c1[m][ri * 4 + 3]);
+                }
+            }
+        }
+    }
+"""
+
+_NAX_GROUPED_SINGLE_MM_SOURCE = """
+    uint tid = thread_position_in_threadgroup.x;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+
+    int y_row = 0;
+    int group = 0;
+    short tgp_bm = 0;
+    if (!exl3_schedule_row_tile<BM>(
+            offsets, int(NUM_EXPERTS), int(M_PAIRS),
+            int(threadgroup_position_in_grid.y), lane,
+            y_row, group, tgp_bm)) {
+        return;
+    }
+
+    constexpr uint BK_PAD = 40u;
+    constexpr uint BN_TILES = uint(BN / 16);
+    constexpr uint WPT = uint(16 * BITS);
+    constexpr uint K_DIM = uint(K_TILES) * 16u;
+    constexpr uint N_DIM = uint(N_TILES) * 16u;
+    // Ensure >= 17,408 B TG SRAM on M5 Ultra (BM=16,BN=128 -> 19.25 KiB; BM=32,BN=64 -> 17.5 KiB)
+    constexpr uint PAD_HALFS = (BN == 64) ? 1024u : 64u;
+
+    threadgroup half vtab_tg[4096];
+    threadgroup half Ws[BN * BK_PAD];
+    threadgroup half Xs[BM * BK_PAD];
+    threadgroup half _sram_pad[PAD_HALFS];
+    if (tid == 0u) {
+        _sram_pad[0] = half(0.0f);
+    }
+
+    if (CODEBOOK == 0) {
+        for (uint i = tid; i < 4096u; i += 128u) {
+            vtab_tg[i] = vtab[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint nt_base = threadgroup_position_in_grid.x * BN_TILES;
+    uint sg_m = (sg / uint(WN)) * 16u;
+    uint sg_n = (sg % uint(WN)) * 32u;
+
+    short qid = short(lane >> 2);
+    short fm = ((qid & 4) | (short(lane >> 1) & 3));
+    short fn = ((qid & 2) | short(lane & 1u)) * 4;
+
+    uint r_col = lane & 3u;
+    uint n0 = 2u * (lane >> 3) + ((lane >> 2) & 1u);
+    uint ks[4] = {2u * r_col, 2u * r_col + 1u, 2u * r_col + 8u, 2u * r_col + 9u};
+
+    vec<float, 8> c0 = vec<float, 8>(0.0f);
+    vec<float, 8> c1 = vec<float, 8>(0.0f);
+
+    uint x_col4 = (tid & 7u) * 4u;
+    uint x_r0 = tid >> 3;  // 0..15
+
+    for (uint kt_base = 0u; kt_base < uint(K_TILES); kt_base += 2u) {
+        size_t k_off = size_t(kt_base) * 16u + size_t(x_col4);
+        for (uint r = x_r0; r < uint(BM); r += 16u) {
+            vec<half, 4> xv = (int(r) < int(tgp_bm))
+                ? *reinterpret_cast<const device vec<half, 4>*>(
+                      xh + size_t(y_row + int(r)) * size_t(K_DIM) + k_off)
+                : vec<half, 4>(half(0.0f));
+            *reinterpret_cast<threadgroup vec<half, 4>*>(
+                Xs + r * BK_PAD + x_col4) = xv;
+        }
+
+        for (uint idx = sg; idx < BN_TILES * 2u; idx += 4u) {
+            uint nl = idx >> 1;
+            uint kl = idx & 1u;
+            uint nt = nt_base + nl;
+            uint kt = kt_base + kl;
+            threadgroup half* ws_tile = Ws + (nl * 16u) * BK_PAD + kl * 16u;
+            if (nt < uint(N_TILES) && kt < uint(K_TILES)) {
+                size_t tile_idx = (size_t(group) * size_t(N_TILES) + size_t(nt)) * size_t(K_TILES) + size_t(kt);
+                uint16_t st[8];
+                unpack_states8<BITS>(trellis + tile_idx * size_t(WPT), lane, st);
+                for (int j = 0; j < 4; ++j) {
+                    ws_tile[n0 * BK_PAD + ks[j]] =
+                        decode_trellis_half<CODEBOOK, BITS>(st[j], vtab_tg, dtab);
+                    ws_tile[(n0 + 8u) * BK_PAD + ks[j]] =
+                        decode_trellis_half<CODEBOOK, BITS>(st[j + 4], vtab_tg, dtab);
+                }
+            } else {
+                for (int j = 0; j < 4; ++j) {
+                    ws_tile[n0 * BK_PAD + ks[j]] = half(0.0f);
+                    ws_tile[(n0 + 8u) * BK_PAD + ks[j]] = half(0.0f);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (int(sg_m) < int(tgp_bm)) {
+            for (uint kl = 0u; kl < 2u; ++kl) {
+                uint k_sub = kl * 16u + uint(fn);
+                const threadgroup half* p0 = Ws + (sg_n + uint(fm)) * BK_PAD + k_sub;
+                const threadgroup half* p1 = p0 + 16u * BK_PAD;
+                vec<half, 4> b0_lo = *reinterpret_cast<const threadgroup vec<half, 4>*>(p0);
+                vec<half, 4> b0_hi = *reinterpret_cast<const threadgroup vec<half, 4>*>(p0 + 8u * BK_PAD);
+                vec<half, 4> b1_lo = *reinterpret_cast<const threadgroup vec<half, 4>*>(p1);
+                vec<half, 4> b1_hi = *reinterpret_cast<const threadgroup vec<half, 4>*>(p1 + 8u * BK_PAD);
+                vec<half, 8> b0 = vec<half, 8>(b0_lo[0], b0_lo[1], b0_lo[2], b0_lo[3],
+                                               b0_hi[0], b0_hi[1], b0_hi[2], b0_hi[3]);
+                vec<half, 8> b1 = vec<half, 8>(b1_lo[0], b1_lo[1], b1_lo[2], b1_lo[3],
+                                               b1_hi[0], b1_hi[1], b1_hi[2], b1_hi[3]);
+                const threadgroup half* xp = Xs + (sg_m + uint(fm)) * BK_PAD + k_sub;
+                vec<half, 4> a_lo = *reinterpret_cast<const threadgroup vec<half, 4>*>(xp);
+                vec<half, 4> a_hi = *reinterpret_cast<const threadgroup vec<half, 4>*>(xp + 8u * BK_PAD);
+                vec<half, 8> a = vec<half, 8>(a_lo[0], a_lo[1], a_lo[2], a_lo[3],
+                                              a_hi[0], a_hi[1], a_hi[2], a_hi[3]);
+                exl3_nax_mma_16x32x16(c0, c1, a, b0, b1);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint out_col0 = nt_base * 16u + sg_n + uint(fn);
+    uint out_col1 = out_col0 + 16u;
+    for (int ri = 0; ri < 2; ++ri) {
+        int r_local = int(sg_m) + int(fm) + ri * 8;
+        if (r_local < int(tgp_bm)) {
+            device float* row_ptr = y_rot + size_t(y_row + r_local) * size_t(N_DIM);
+            if (out_col0 + 4u <= N_DIM) {
+                *reinterpret_cast<device vec<float, 4>*>(row_ptr + out_col0) =
+                    vec<float, 4>(c0[ri * 4 + 0], c0[ri * 4 + 1],
+                                  c0[ri * 4 + 2], c0[ri * 4 + 3]);
+            }
+            if (out_col1 + 4u <= N_DIM) {
+                *reinterpret_cast<device vec<float, 4>*>(row_ptr + out_col1) =
+                    vec<float, 4>(c1[ri * 4 + 0], c1[ri * 4 + 1],
+                                  c1[ri * 4 + 2], c1[ri * 4 + 3]);
+            }
+        }
+    }
+"""
+
 
 def _metal_gpu_active() -> bool:
     return mx.metal.is_available() and mx.default_device() == mx.gpu
+
+
+def _nax_tensor_ops_active() -> bool:
+    return _metal_gpu_active() and _smla_is_available(_SMLA_TENSOR_OPS.name)
 
 
 @lru_cache(maxsize=1)
@@ -834,11 +1308,71 @@ def _post_had_combine_kernel():
 def _pre_had_single_kernel():
     return mx.fast.metal_kernel(
         name="exl3_pre_had_single",
-        input_names=["x", "inds", "suh"],
+        input_names=["x", "order", "inds", "suh"],
         output_names=["xh"],
         header=_METAL_HEADER,
         source=_PRE_HAD_SINGLE_SOURCE,
     )
+
+
+@lru_cache(maxsize=1)
+def _expert_offsets_kernel():
+    return mx.fast.metal_kernel(
+        name="exl3_expert_offsets",
+        input_names=["sorted_inds"],
+        output_names=["offsets"],
+        header=_METAL_HEADER,
+        source=_EXPERT_OFFSETS_SOURCE,
+    )
+
+
+@lru_cache(maxsize=1)
+def _moe_pre_had_dual_sorted_kernel():
+    return mx.fast.metal_kernel(
+        name="exl3_moe_pre_had_dual_sorted",
+        input_names=["x", "order", "sorted_inds", "gate_suh", "up_suh"],
+        output_names=["xh_gate", "xh_up"],
+        header=_METAL_HEADER,
+        source=_MOE_PRE_HAD_DUAL_SORTED_SOURCE,
+    )
+
+
+@lru_cache(maxsize=1)
+def _post_had_combine_sorted_kernel():
+    return mx.fast.metal_kernel(
+        name="exl3_post_had_combine_sorted",
+        input_names=["y_rot", "inv_order", "inds", "scores", "svh"],
+        output_names=["out"],
+        header=_METAL_HEADER,
+        source=_POST_HAD_COMBINE_SORTED_SOURCE,
+    )
+
+
+@lru_cache(maxsize=1)
+def _nax_grouped_gate_up_mm_kernel():
+    return mx.fast.metal_kernel(
+        name="exl3_nax_grouped_gate_up_mm",
+        input_names=["xh_gate", "xh_up", "offsets", "gate_trellis", "up_trellis", "vtab", "dtab"],
+        output_names=["gate_rot", "up_rot"],
+        header=_NAX_METAL_HEADER,
+        source=_NAX_GROUPED_GATE_UP_MM_SOURCE,
+    )
+
+
+@lru_cache(maxsize=1)
+def _nax_grouped_single_mm_kernel():
+    return mx.fast.metal_kernel(
+        name="exl3_nax_grouped_single_mm",
+        input_names=["xh", "offsets", "trellis", "vtab", "dtab"],
+        output_names=["y_rot"],
+        header=_NAX_METAL_HEADER,
+        source=_NAX_GROUPED_SINGLE_MM_SOURCE,
+    )
+
+
+@lru_cache(maxsize=1)
+def _zero_offset_i32() -> mx.array:
+    return mx.zeros((1,), dtype=mx.int32)
 
 
 @lru_cache(maxsize=1)
@@ -965,8 +1499,8 @@ def exl3_linear_forward(
         svh_2d = svh.reshape(1, out_features)
         dummy_inds = _dummy_u32()
         (xh,) = _pre_had_single_kernel()(
-            inputs=[x2d, dummy_inds, suh_2d],
-            template=[("INDEXED", False), ("TOP_K", 1), ("K_DIM", in_features)],
+            inputs=[x2d, dummy_inds, dummy_inds, suh_2d],
+            template=[("SORTED", False), ("INDEXED", False), ("TOP_K", 1), ("K_DIM", in_features)],
             grid=((in_features // HAD_BLOCK) * 32, rows, 1),
             threadgroup=(32, 1, 1),
             output_shapes=[(rows, in_features)],
@@ -1008,7 +1542,67 @@ def exl3_linear_forward(
             y = y + bias.astype(out_dtype)
         return y.reshape(*orig_shape[:-1], out_features)
 
-    # Prefill / CPU path: use float16 rotated boundary precision (matching B12X rotation_dtype=float16)
+    if (
+        _nax_tensor_ops_active()
+        and bits in (2, 3, 4)
+        and rows > gemv_max_rows
+        and in_features % HAD_BLOCK == 0
+        and out_features % HAD_BLOCK == 0
+    ):
+        suh_2d = suh.reshape(1, in_features)
+        svh_2d = svh.reshape(1, out_features)
+        dummy_inds = _dummy_u32()
+        (xh,) = _pre_had_single_kernel()(
+            inputs=[x2d, dummy_inds, dummy_inds, suh_2d],
+            template=[("SORTED", False), ("INDEXED", False), ("TOP_K", 1), ("K_DIM", in_features)],
+            grid=((in_features // HAD_BLOCK) * 32, rows, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(rows, in_features)],
+            output_dtypes=[mx.float16],
+        )
+        vtab = lut_e4m3_value_table_f16()
+        dtab = direct_table_f16(cb, bits) if cb != LUT_E4M3 else vtab
+        bm, bn, wm, wn = (32, 64, 2, 2) if rows > 64 else (16, 128, 1, 4)
+        n_blocks = (out_features + bn - 1) // bn
+        m_tiles = (rows + bm - 1) // bm
+        (y_rot,) = _nax_grouped_single_mm_kernel()(
+            inputs=[xh, _zero_offset_i32(), trellis[None, ...], vtab, dtab],
+            template=[
+                ("CODEBOOK", CODEBOOK_IDS[cb]),
+                ("BITS", bits),
+                ("N_TILES", nt),
+                ("K_TILES", kt),
+                ("M_PAIRS", rows),
+                ("NUM_EXPERTS", 1),
+                ("BM", bm),
+                ("BN", bn),
+                ("WM", wm),
+                ("WN", wn),
+            ],
+            grid=(n_blocks * 128, m_tiles, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(rows, out_features)],
+            output_dtypes=[mx.float32],
+        )
+        (y,) = _post_had_combine_kernel()(
+            inputs=[y_rot, dummy_inds, _dummy_f32(), svh_2d],
+            template=[
+                ("OUT_T", out_dtype),
+                ("COMBINE", False),
+                ("INDEXED", False),
+                ("TOP_K", 1),
+                ("N_DIM", out_features),
+            ],
+            grid=((out_features // HAD_BLOCK) * 32, rows, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(rows, out_features)],
+            output_dtypes=[out_dtype],
+        )
+        if bias is not None:
+            y = y + bias.astype(out_dtype)
+        return y.reshape(*orig_shape[:-1], out_features)
+
+    # Fallback CPU / non-NAX prefill path: float16 rotated boundary precision
     compute_dtype = mx.float16 if out_dtype in (mx.float16, mx.bfloat16) else mx.float32
     xh = hadamard_128(x2d.astype(mx.float32) * suh.astype(mx.float32)).astype(compute_dtype)
     chunk_tiles = max(8, prefill_chunk_n // 16)
@@ -1070,13 +1664,13 @@ def exl3_switch_linear_forward(
     if (
         _metal_gpu_active()
         and bits in (2, 3, 4)
-        and 1 <= pairs <= gemv_max_pairs
+        and 1 <= pairs <= (16 if _nax_tensor_ops_active() else gemv_max_pairs)
         and in_features % HAD_BLOCK == 0
         and out_features % HAD_BLOCK == 0
     ):
         (xh,) = _pre_had_single_kernel()(
-            inputs=[x_flat, idx_flat, suh],
-            template=[("INDEXED", True), ("TOP_K", 1), ("K_DIM", in_features)],
+            inputs=[x_flat, _dummy_u32(), idx_flat, suh],
+            template=[("SORTED", False), ("INDEXED", True), ("TOP_K", 1), ("K_DIM", in_features)],
             grid=((in_features // HAD_BLOCK) * 32, pairs, 1),
             threadgroup=(32, 1, 1),
             output_shapes=[(pairs, in_features)],
@@ -1119,7 +1713,88 @@ def exl3_switch_linear_forward(
             y = y + mx.expand_dims(bias[indices].astype(out_dtype), -2)
         return y
 
-    # Prefill / CPU path using unique active experts + mx.gather_mm (float16 rotated boundary on M5 NAX)
+    if (
+        _nax_tensor_ops_active()
+        and bits in (2, 3, 4)
+        and pairs > 16
+        and in_features % HAD_BLOCK == 0
+        and out_features % HAD_BLOCK == 0
+    ):
+        num_experts = trellis.shape[0]
+        if sorted_indices:
+            order = mx.arange(pairs, dtype=mx.uint32)
+            inv_order = order
+            sorted_inds = idx_flat
+        else:
+            order = mx.argsort(idx_flat).astype(mx.uint32)
+            inv_order = mx.argsort(order).astype(mx.uint32)
+            sorted_inds = idx_flat[order]
+        (offsets,) = _expert_offsets_kernel()(
+            inputs=[sorted_inds],
+            template=[("M_PAIRS", pairs), ("NUM_EXPERTS", num_experts)],
+            grid=(((num_experts + 127) // 128) * 128, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(num_experts,)],
+            output_dtypes=[mx.int32],
+        )
+        (xh_sorted,) = _pre_had_single_kernel()(
+            inputs=[x_flat, order, sorted_inds, suh],
+            template=[
+                ("SORTED", not sorted_indices),
+                ("INDEXED", True),
+                ("TOP_K", 1),
+                ("K_DIM", in_features),
+            ],
+            grid=((in_features // HAD_BLOCK) * 32, pairs, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(pairs, in_features)],
+            output_dtypes=[mx.float16],
+        )
+        vtab = lut_e4m3_value_table_f16()
+        dtab = direct_table_f16(cb, bits) if cb != LUT_E4M3 else vtab
+        bm, bn, wm, wn = (32, 64, 2, 2) if pairs > 1024 else (16, 128, 1, 4)
+        n_blocks = (out_features + bn - 1) // bn
+        max_row_tiles = min(pairs, (pairs // bm) + min(pairs, num_experts))
+        (y_rot_sorted,) = _nax_grouped_single_mm_kernel()(
+            inputs=[xh_sorted, offsets, trellis, vtab, dtab],
+            template=[
+                ("CODEBOOK", CODEBOOK_IDS[cb]),
+                ("BITS", bits),
+                ("N_TILES", nt),
+                ("K_TILES", kt),
+                ("M_PAIRS", pairs),
+                ("NUM_EXPERTS", num_experts),
+                ("BM", bm),
+                ("BN", bn),
+                ("WM", wm),
+                ("WN", wn),
+            ],
+            grid=(n_blocks * 128, max_row_tiles, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(pairs, out_features)],
+            output_dtypes=[mx.float32],
+        )
+        (y,) = _post_had_combine_sorted_kernel()(
+            inputs=[y_rot_sorted, inv_order, idx_flat, _dummy_f32(), svh],
+            template=[
+                ("OUT_T", out_dtype),
+                ("COMBINE", False),
+                ("SORTED", not sorted_indices),
+                ("INDEXED", True),
+                ("TOP_K", 1),
+                ("N_DIM", out_features),
+            ],
+            grid=((out_features // HAD_BLOCK) * 32, pairs, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(pairs, out_features)],
+            output_dtypes=[out_dtype],
+        )
+        y = y.reshape(*target_batch, m_dim, out_features)
+        if bias is not None:
+            y = y + mx.expand_dims(bias[indices].astype(out_dtype), -2)
+        return y
+
+    # Fallback CPU / non-NAX path using unique active experts + mx.gather_mm
     compute_dtype = mx.float16 if out_dtype in (mx.float16, mx.bfloat16) else mx.float32
     xh = hadamard_128(
         x_flat.astype(mx.float32) * suh[idx_flat].astype(mx.float32)
@@ -1292,6 +1967,167 @@ def _compiled_moe_fused_fn(
     return mx.compile(run)
 
 
+@lru_cache(maxsize=64)
+def _compiled_moe_nax_grouped_fn(
+    codebook_id: int,
+    bits: int,
+    act_id: int,
+    beta: float,
+    lbeta: float,
+    num_experts: int,
+    h_dim: int,
+    i_dim: int,
+    top_k: int,
+    combine: bool,
+):
+    beta_s = scalar(beta)
+    lbeta_s = scalar(lbeta)
+    ht = h_dim // 16
+    it = i_dim // 16
+    off_grid_x = ((num_experts + 127) // 128) * 128
+
+    def run(
+        x2d,
+        inds_flat,
+        scores_flat,
+        gate_trellis,
+        gate_suh,
+        gate_svh,
+        up_trellis,
+        up_suh,
+        up_svh,
+        down_trellis,
+        down_suh,
+        down_svh,
+        vtab,
+        dtab,
+    ):
+        tokens = x2d.shape[0]
+        pairs = inds_flat.size
+        out_dtype = mx.result_type(x2d.dtype, scores_flat.dtype) if combine else x2d.dtype
+
+        order = mx.argsort(inds_flat).astype(mx.uint32)
+        inv_order = mx.argsort(order).astype(mx.uint32)
+        sorted_inds = inds_flat[order]
+
+        (offsets,) = _expert_offsets_kernel()(
+            inputs=[sorted_inds],
+            template=[("M_PAIRS", pairs), ("NUM_EXPERTS", num_experts)],
+            grid=(off_grid_x, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(num_experts,)],
+            output_dtypes=[mx.int32],
+        )
+        xh_gate, xh_up = _moe_pre_had_dual_sorted_kernel()(
+            inputs=[x2d, order, sorted_inds, gate_suh, up_suh],
+            template=[("TOP_K", top_k), ("H", h_dim)],
+            grid=((h_dim // HAD_BLOCK) * 32, pairs, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(pairs, h_dim), (pairs, h_dim)],
+            output_dtypes=[mx.float16, mx.float16],
+        )
+
+        bm_gu = 32 if pairs > 1024 else 16
+        max_tiles_gu = min(pairs, (pairs // bm_gu) + min(pairs, num_experts))
+        gu_n_blocks = (i_dim + 63) // 64
+        gate_rot, up_rot = _nax_grouped_gate_up_mm_kernel()(
+            inputs=[xh_gate, xh_up, offsets, gate_trellis, up_trellis, vtab, dtab],
+            template=[
+                ("CODEBOOK", codebook_id),
+                ("BITS", bits),
+                ("N_TILES", it),
+                ("K_TILES", ht),
+                ("M_PAIRS", pairs),
+                ("NUM_EXPERTS", num_experts),
+                ("BM", bm_gu),
+            ],
+            grid=(gu_n_blocks * 128, max_tiles_gu, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(pairs, i_dim), (pairs, i_dim)],
+            output_dtypes=[mx.float32, mx.float32],
+        )
+
+        (h_rot,) = _moe_mid_act_had_kernel()(
+            inputs=[gate_rot, up_rot, sorted_inds, gate_svh, up_svh, down_suh, beta_s, lbeta_s],
+            template=[("ACT", act_id), ("I_DIM", i_dim)],
+            grid=((i_dim // HAD_BLOCK) * 32, pairs, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(pairs, i_dim)],
+            output_dtypes=[mx.float16],
+        )
+
+        bm_dn, bn_dn, wm_dn, wn_dn = (32, 64, 2, 2) if pairs > 1024 else (16, 128, 1, 4)
+        max_tiles_dn = min(pairs, (pairs // bm_dn) + min(pairs, num_experts))
+        dn_n_blocks = (h_dim + bn_dn - 1) // bn_dn
+        (y_rot_sorted,) = _nax_grouped_single_mm_kernel()(
+            inputs=[h_rot, offsets, down_trellis, vtab, dtab],
+            template=[
+                ("CODEBOOK", codebook_id),
+                ("BITS", bits),
+                ("N_TILES", ht),
+                ("K_TILES", it),
+                ("M_PAIRS", pairs),
+                ("NUM_EXPERTS", num_experts),
+                ("BM", bm_dn),
+                ("BN", bn_dn),
+                ("WM", wm_dn),
+                ("WN", wn_dn),
+            ],
+            grid=(dn_n_blocks * 128, max_tiles_dn, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(pairs, h_dim)],
+            output_dtypes=[mx.float32],
+        )
+
+        rows_out = tokens if combine else pairs
+        (out,) = _post_had_combine_sorted_kernel()(
+            inputs=[y_rot_sorted, inv_order, inds_flat, scores_flat, down_svh],
+            template=[
+                ("OUT_T", out_dtype),
+                ("COMBINE", combine),
+                ("SORTED", True),
+                ("INDEXED", True),
+                ("TOP_K", top_k),
+                ("N_DIM", h_dim),
+            ],
+            grid=((h_dim // HAD_BLOCK) * 32, rows_out, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(rows_out, h_dim)],
+            output_dtypes=[out_dtype],
+        )
+        return out
+
+    return run
+
+
+def _can_use_nax_grouped_moe(switch_glu, x: mx.array, indices: mx.array) -> bool:
+    if not _nax_tensor_ops_active() or switch_glu.training:
+        return False
+    if x.dtype not in (mx.bfloat16, mx.float16):
+        return False
+    act_id = getattr(switch_glu.activation, "metal_act", None)
+    if act_id not in (0, 1, 2):
+        return False
+    gp, up, dp = switch_glu.gate_proj, switch_glu.up_proj, switch_glu.down_proj
+    if any("bias" in p for p in (gp, up, dp)):
+        return False
+    bits = gp.bits
+    if bits not in (2, 3, 4) or up.bits != bits or dp.bits != bits:
+        return False
+    cb = gp.codebook
+    if up.codebook != cb or dp.codebook != cb:
+        return False
+    h_dim = x.shape[-1]
+    i_dim = gp.output_dims
+    tokens = x.size // h_dim
+    return (
+        tokens >= 2
+        and indices.shape[:-1] == x.shape[:-1]
+        and h_dim % HAD_BLOCK == 0
+        and i_dim % HAD_BLOCK == 0
+    )
+
+
 def _can_use_fused_moe(switch_glu, x: mx.array, indices: mx.array, max_tokens: int = 16) -> bool:
     if not _metal_gpu_active() or switch_glu.training:
         return False
@@ -1312,8 +2148,9 @@ def _can_use_fused_moe(switch_glu, x: mx.array, indices: mx.array, max_tokens: i
     h_dim = x.shape[-1]
     i_dim = gp.output_dims
     tokens = x.size // h_dim
+    eff_max = 1 if _nax_tensor_ops_active() else max_tokens
     return (
-        1 <= tokens <= max_tokens
+        1 <= tokens <= eff_max
         and indices.shape[:-1] == x.shape[:-1]
         and h_dim % HAD_BLOCK == 0
         and i_dim % HAD_BLOCK == 0
@@ -1322,6 +2159,49 @@ def _can_use_fused_moe(switch_glu, x: mx.array, indices: mx.array, max_tokens: i
 
 def exl3_switch_glu_forward(switch_glu, x: mx.array, indices: mx.array) -> mx.array:
     """EXL3SwitchGLU forward returning ``(..., top_k, hidden_dims)``."""
+    if _can_use_nax_grouped_moe(switch_glu, x, indices):
+        gp, up, dp = switch_glu.gate_proj, switch_glu.up_proj, switch_glu.down_proj
+        act_mod = switch_glu.activation
+        beta = float(getattr(act_mod, "beta", 1.0) or 1.0)
+        lbeta_raw = getattr(act_mod, "linear_beta", None)
+        lbeta = float(lbeta_raw) if lbeta_raw is not None else 0.0
+        cb = gp.codebook
+        cb_id = CODEBOOK_IDS[cb]
+        vtab = lut_e4m3_value_table_f16()
+        dtab = direct_table_f16(cb, gp.bits) if cb != LUT_E4M3 else vtab
+        h_dim = x.shape[-1]
+        i_dim = gp.output_dims
+        top_k = indices.shape[-1]
+        fn = _compiled_moe_nax_grouped_fn(
+            cb_id,
+            gp.bits,
+            act_mod.metal_act,
+            beta,
+            lbeta,
+            gp.num_experts,
+            h_dim,
+            i_dim,
+            top_k,
+            False,
+        )
+        out = fn(
+            x.reshape(-1, h_dim),
+            indices.reshape(-1).astype(mx.uint32),
+            _dummy_f32(),
+            gp.trellis,
+            gp.suh,
+            gp.svh,
+            up.trellis,
+            up.suh,
+            up.svh,
+            dp.trellis,
+            dp.suh,
+            dp.svh,
+            vtab,
+            dtab,
+        )
+        return out.reshape(*indices.shape, h_dim)
+
     if _can_use_fused_moe(switch_glu, x, indices):
         gp, up, dp = switch_glu.gate_proj, switch_glu.up_proj, switch_glu.down_proj
         act_mod = switch_glu.activation
@@ -1363,6 +2243,49 @@ def exl3_switch_glu_combine(
     switch_glu, x: mx.array, indices: mx.array, scores: mx.array
 ) -> mx.array:
     """EXL3SwitchGLU fused weighted sum returning ``(..., hidden_dims)``."""
+    if _can_use_nax_grouped_moe(switch_glu, x, indices):
+        gp, up, dp = switch_glu.gate_proj, switch_glu.up_proj, switch_glu.down_proj
+        act_mod = switch_glu.activation
+        beta = float(getattr(act_mod, "beta", 1.0) or 1.0)
+        lbeta_raw = getattr(act_mod, "linear_beta", None)
+        lbeta = float(lbeta_raw) if lbeta_raw is not None else 0.0
+        cb = gp.codebook
+        cb_id = CODEBOOK_IDS[cb]
+        vtab = lut_e4m3_value_table_f16()
+        dtab = direct_table_f16(cb, gp.bits) if cb != LUT_E4M3 else vtab
+        h_dim = x.shape[-1]
+        i_dim = gp.output_dims
+        top_k = indices.shape[-1]
+        fn = _compiled_moe_nax_grouped_fn(
+            cb_id,
+            gp.bits,
+            act_mod.metal_act,
+            beta,
+            lbeta,
+            gp.num_experts,
+            h_dim,
+            i_dim,
+            top_k,
+            True,
+        )
+        out = fn(
+            x.reshape(-1, h_dim),
+            indices.reshape(-1).astype(mx.uint32),
+            scores.reshape(-1),
+            gp.trellis,
+            gp.suh,
+            gp.svh,
+            up.trellis,
+            up.suh,
+            up.svh,
+            dp.trellis,
+            dp.suh,
+            dp.svh,
+            vtab,
+            dtab,
+        )
+        return out.reshape(*x.shape)
+
     if _can_use_fused_moe(switch_glu, x, indices):
         gp, up, dp = switch_glu.gate_proj, switch_glu.up_proj, switch_glu.down_proj
         act_mod = switch_glu.activation
