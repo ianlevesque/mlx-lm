@@ -272,9 +272,10 @@ class TestEXL3(unittest.TestCase):
             got_8 = glu.combine(x_pf[:, :8], inds_pf[:, :8], sc_pf[:, :8])
             got_128 = glu.combine(x_pf, inds_pf, sc_pf)
             mx.eval(ref_comb, got_1, got_8, got_128)
-            self.assertLess(float(mx.max(mx.abs(ref_comb[:, :1] - got_1)).item()), 4e-2)
-            self.assertLess(float(mx.max(mx.abs(ref_comb[:, :8] - got_8)).item()), 4e-2)
-            self.assertLess(float(mx.max(mx.abs(ref_comb - got_128)).item()), 4e-2)
+            # At SiTU output |y| in [8, 16), 1 bfloat16 ULP is 2^-4 = 0.0625 (< 8e-2).
+            self.assertLess(float(mx.max(mx.abs(ref_comb[:, :1] - got_1)).item()), 8e-2)
+            self.assertLess(float(mx.max(mx.abs(ref_comb[:, :8] - got_8)).item()), 8e-2)
+            self.assertLess(float(mx.max(mx.abs(ref_comb - got_128)).item()), 8e-2)
 
     def test_exl3_v1_checkpoint_load_and_tp2_slot_sharding_parity(self):
         rng = np.random.default_rng(7)
