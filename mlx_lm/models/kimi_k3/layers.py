@@ -7,6 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
+from mlx_lm.kernels.expert_routing import expert_routing
 from mlx_lm.layers.attention import MultiLinear, scaled_dot_product_attention
 from mlx_lm.layers.moe import SwitchGLU
 from mlx_lm.layers.recurrent import gated_delta_update, normalize_qk
@@ -337,6 +338,8 @@ class KimiK3MLAAttention(nn.Module):
 
 
 class SiTU(nn.Module):
+    metal_act = 2
+
     def __init__(self, beta: float = 1.0, linear_beta: Optional[float] = None):
         super().__init__()
         self.beta = beta
@@ -433,18 +436,35 @@ class KimiK3SparseMoE(nn.Module):
             x = sum_gradients(self.sharding_group)(x)
 
         scores = self.gate(x)
-        inds, weights = _group_expert_select(
-            scores,
-            self.e_score_correction_bias,
-            self.args.num_experts_per_token,
-            self.args.num_expert_group,
-            self.args.topk_group,
-            self.args.routed_scaling_factor,
-            self.args.moe_renormalize,
-        )
+        if (
+            not self.training
+            and mx.metal.is_available()
+            and mx.default_device() == mx.gpu
+            and self.args.num_expert_group == 1
+            and self.args.moe_renormalize
+            and self.args.num_experts_per_token > 1
+        ):
+            inds, weights = expert_routing(
+                scores,
+                self.e_score_correction_bias,
+                top_k=self.args.num_experts_per_token,
+                multiplier=1.0,
+                score_eps=1e-20,
+                route_scale=self.args.routed_scaling_factor,
+            )
+            weights = weights.astype(scores.dtype)
+        else:
+            inds, weights = _group_expert_select(
+                scores,
+                self.e_score_correction_bias,
+                self.args.num_experts_per_token,
+                self.args.num_expert_group,
+                self.args.topk_group,
+                self.args.routed_scaling_factor,
+                self.args.moe_renormalize,
+            )
         y = self.routed_expert_down_proj(x) if self.latent_size is not None else x
-        y = self.switch_mlp(y, inds)
-        y = (y * weights[..., None]).sum(axis=-2)
+        y = self.switch_mlp.combine(y, inds, weights)
         shared = self.shared_experts(x) if self.shared_experts is not None else None
         if self.sharding_group is not None:
             if shared is not None:

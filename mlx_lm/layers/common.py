@@ -88,6 +88,8 @@ class XieLU(nn.Module):
 
 
 class SwiGLU(nn.Module):
+    metal_act = 0
+
     def __init__(self):
         super().__init__()
 

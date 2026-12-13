@@ -620,19 +620,15 @@ def _eager_class(cls: type, max_tokens: int) -> type:
             # We check if we send, and save the hidden state for the next step's wait.
             if small:
                 try:
-                    mx.async_eval(out)
-                    hidden = out
-                    if not isinstance(out, mx.array):
-                        hidden = next(
-                            (
-                                v
-                                for _, v in tree_flatten(out)
-                                if isinstance(v, mx.array)
-                            ),
-                            None,
-                        )
-                    if hidden is not None:
-                        self.__dict__["_eager_prev"] = hidden
+                    if isinstance(out, mx.array):
+                        arrays = [out]
+                    else:
+                        arrays = [
+                            v for _, v in tree_flatten(out) if isinstance(v, mx.array)
+                        ]
+                    if arrays:
+                        mx.async_eval(arrays)
+                        self.__dict__["_eager_prev"] = arrays[0]
                 except ValueError:
                     # mx.compile, grad and vmap do not allow async_eval: skip the send.
                     pass

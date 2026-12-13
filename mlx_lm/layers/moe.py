@@ -5,6 +5,7 @@ import math
 import mlx.core as mx
 import mlx.nn as nn
 
+from mlx_lm.kernels.switch_glu import can_combine, switch_glu_combine
 from mlx_lm.layers.common import SwiGLU
 
 __all__ = [
@@ -218,6 +219,14 @@ class SwitchGLU(nn.Module):
 
         return x.squeeze(-2)
 
+    def combine(self, x, indices, scores) -> mx.array:
+        """The experts' outputs weighted by ``scores`` and summed over the experts,
+        ``(self(x, indices) * scores[..., None]).sum(axis=-2)``: in fused Metal kernels
+        for one token where they apply (``kernels.switch_glu.can_combine``)."""
+        if can_combine(self, x):
+            return switch_glu_combine(self, x, indices, scores)
+        return (self(x, indices) * scores[..., None]).sum(axis=-2)
+
 
 class SwitchMLP(nn.Module):
     def __init__(
@@ -253,3 +262,11 @@ class SwitchMLP(nn.Module):
             x = _scatter_unsort(x, inv_order, indices.shape)
 
         return x.squeeze(-2)
+
+    def combine(self, x, indices, scores) -> mx.array:
+        """The experts' outputs weighted by ``scores`` and summed over the experts,
+        ``(self(x, indices) * scores[..., None]).sum(axis=-2)``: in fused Metal kernels
+        for one token where they apply (``kernels.switch_glu.can_combine``)."""
+        if can_combine(self, x):
+            return switch_glu_combine(self, x, indices, scores)
+        return (self(x, indices) * scores[..., None]).sum(axis=-2)

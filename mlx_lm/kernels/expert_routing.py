@@ -67,11 +67,15 @@ _ROUTING_SOURCE = """
     }
 """
 
-_routing_kernel = mx.fast.metal_kernel(
-    name="expert_routing",
-    input_names=["logits", "bias", "multiplier", "eps", "scale"],
-    output_names=["inds", "weights"],
-    source=_ROUTING_SOURCE,
+_routing_kernel = (
+    mx.fast.metal_kernel(
+        name="expert_routing",
+        input_names=["logits", "bias", "multiplier", "eps", "scale"],
+        output_names=["inds", "weights"],
+        source=_ROUTING_SOURCE,
+    )
+    if mx.metal.is_available()
+    else None
 )
 
 

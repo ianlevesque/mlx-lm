@@ -221,6 +221,53 @@ def gather_prompt_cache(prompt_cache: List[Any], group: mx.distributed.Group) ->
                 setattr(c, name, gathered.reshape(*middle, size * d))
 
 
+def shard_replicated_kv_caches(prompt_cache: List[Any], rank: int, size: int) -> None:
+    """Shard only replicated KVCache leaves (e.g. MLA/DSA inside a hybrid KDA+DSA cache)."""
+    if size < 2:
+        return
+    sliced = []
+    for c in _leaf_caches(prompt_cache):
+        if type(c) is not KVCache:
+            continue
+        for name in ("keys", "values"):
+            array = getattr(c, name, None)
+            if array is not None and array.shape[-1] > 0 and array.shape[-1] % size == 0:
+                d = array.shape[-1] // size
+                part = mx.contiguous(array[..., rank * d : (rank + 1) * d])
+                setattr(c, name, part)
+                sliced.append(part)
+    if sliced:
+        mx.eval(sliced)
+
+
+def gather_replicated_kv_caches(
+    prompt_cache: List[Any], group: mx.distributed.Group
+) -> None:
+    """Inverse of ``shard_replicated_kv_caches`` across tensor-parallel ranks."""
+    size = group.size()
+    if size < 2:
+        return
+    restored = []
+    for c in _leaf_caches(prompt_cache):
+        if type(c) is not KVCache:
+            continue
+        for name in ("keys", "values"):
+            array = getattr(c, name, None)
+            if array is not None and array.shape[-1] > 0:
+                moved = mx.moveaxis(array, -1, 0)
+                gathered = mx.distributed.all_gather(moved, group=group)
+                d = moved.shape[0]
+                middle = moved.shape[1:]
+                gathered = gathered.reshape(size, d, *middle)
+                axes = tuple(range(2, 2 + len(middle))) + (0, 1)
+                gathered = gathered.transpose(*axes)
+                full = mx.contiguous(gathered.reshape(*middle, size * d))
+                setattr(c, name, full)
+                restored.append(full)
+    if restored:
+        mx.eval(restored)
+
+
 class _BaseCache:
     @property
     def state(self):
