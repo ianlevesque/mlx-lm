@@ -367,10 +367,11 @@ inline uint lut_e4m3_perm12(uint16_t cw) {
     uint prod = 0x3FA7D929u * mixed + 0xC928FD8Eu;
     uint low_top = (prod & hmask) >> 4;
     uint bkey = prod >> uint(32 - BITS);
-    uint rev_b = 0u;
-    for (int bi = 0; bi < BITS; ++bi) {
-        rev_b |= ((branch >> bi) & 1u) << (BITS - 1 - bi);
-    }
+    uint rev_b = (BITS == 2)
+        ? (((branch & 1u) << 1) | (branch >> 1))
+        : ((BITS == 3)
+            ? (((branch & 1u) << 2) | (branch & 2u) | (branch >> 2))
+            : (((branch & 1u) << 3) | ((branch & 2u) << 1) | ((branch & 4u) >> 1) | (branch >> 3)));
     return ((rev_b ^ bkey) << uint(width - 4u)) | low_top;
 }
 
@@ -542,20 +543,12 @@ _MOE_GATE_UP_GEMV_SOURCE = """
     uint nt = threadgroup_position_in_grid.x;
     uint slot = threadgroup_position_in_grid.y;
 
-    threadgroup half vtab_tg[4096];
     threadgroup float part_g[SPT][16];
     threadgroup float part_u[SPT][16];
 
-    if (CODEBOOK == 0) {
-        for (uint i = tid; i < 4096u; i += uint(32 * SPT)) {
-            vtab_tg[i] = vtab[i];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
     uint expert = uint(inds[slot]);
     uint r_col = lane & 3u;
-    uint n0 = 2u * (lane >> 3) + ((lane >> 2) & 1u);
+    uint n0 = lane >> 2;
     uint ks0 = 2u * r_col, ks1 = ks0 + 1u, ks2 = ks0 + 8u, ks3 = ks0 + 9u;
 
     constexpr uint WPT = uint(16 * BITS);
@@ -581,10 +574,10 @@ _MOE_GATE_UP_GEMV_SOURCE = """
         unpack_states8<BITS>(up_trellis + toff, lane, ust);
 
         for (int j = 0; j < 4; ++j) {
-            g0 += decode_trellis_val<CODEBOOK, BITS>(gst[j], vtab_tg, dtab) * xg[j];
-            g1 += decode_trellis_val<CODEBOOK, BITS>(gst[j + 4], vtab_tg, dtab) * xg[j];
-            u0 += decode_trellis_val<CODEBOOK, BITS>(ust[j], vtab_tg, dtab) * xu[j];
-            u1 += decode_trellis_val<CODEBOOK, BITS>(ust[j + 4], vtab_tg, dtab) * xu[j];
+            g0 += float(dtab[uint(gst[j])]) * xg[j];
+            g1 += float(dtab[uint(gst[j + 4])]) * xg[j];
+            u0 += float(dtab[uint(ust[j])]) * xu[j];
+            u1 += float(dtab[uint(ust[j + 4])]) * xu[j];
         }
     }
 
@@ -649,19 +642,11 @@ _MOE_SINGLE_GEMV_SOURCE = """
     uint nt = threadgroup_position_in_grid.x;
     uint slot = threadgroup_position_in_grid.y;
 
-    threadgroup half vtab_tg[4096];
     threadgroup float part_y[SPT][16];
-
-    if (CODEBOOK == 0) {
-        for (uint i = tid; i < 4096u; i += uint(32 * SPT)) {
-            vtab_tg[i] = vtab[i];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
 
     uint expert = INDEXED ? uint(inds[slot]) : 0u;
     uint r_col = lane & 3u;
-    uint n0 = 2u * (lane >> 3) + ((lane >> 2) & 1u);
+    uint n0 = lane >> 2;
     uint ks0 = 2u * r_col, ks1 = ks0 + 1u, ks2 = ks0 + 8u, ks3 = ks0 + 9u;
 
     constexpr uint WPT = uint(16 * BITS);
@@ -678,8 +663,8 @@ _MOE_SINGLE_GEMV_SOURCE = """
         uint16_t st[8];
         unpack_states8<BITS>(trellis + tile_base + size_t(kt) * size_t(WPT), lane, st);
         for (int j = 0; j < 4; ++j) {
-            y0 += decode_trellis_val<CODEBOOK, BITS>(st[j], vtab_tg, dtab) * xv[j];
-            y1 += decode_trellis_val<CODEBOOK, BITS>(st[j + 4], vtab_tg, dtab) * xv[j];
+            y0 += float(dtab[uint(st[j])]) * xv[j];
+            y1 += float(dtab[uint(st[j + 4])]) * xv[j];
         }
     }
 
@@ -861,43 +846,238 @@ _POST_HAD_COMBINE_SORTED_SOURCE = """
     }
 """
 
+_TILE_SCHEDULE_SOURCE = """
+    uint tid = thread_position_in_grid.x;
+    if (tid > 0u) {
+        return;
+    }
+    device int4* out_sched = reinterpret_cast<device int4*>(sched);
+    int out_idx = 0;
+    for (int g = 0; g < int(NUM_EXPERTS); ++g) {
+        int start = offsets[g];
+        int end = (g + 1 < int(NUM_EXPERTS)) ? offsets[g + 1] : int(M_PAIRS);
+        for (int r = start; r < end; r += int(BM)) {
+            int cnt = min(int(BM), end - r);
+            if (out_idx < int(MAX_TILES)) {
+                out_sched[out_idx] = int4(r, g, cnt, 0);
+                out_idx++;
+            }
+        }
+    }
+    for (int i = out_idx; i < int(MAX_TILES); ++i) {
+        out_sched[i] = int4(0, 0, 0, 0);
+    }
+"""
+
+_MOE_GROUPED_GATE_UP_GEMV_SOURCE = """
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    int4 sc = reinterpret_cast<const device int4*>(sched)[threadgroup_position_in_grid.y];
+    int y_row = sc.x;
+    int expert = sc.y;
+    int nrows = sc.z;
+    if (nrows <= 0) {
+        return;
+    }
+
+    threadgroup float part_g[SPT][4][16];
+    threadgroup float part_u[SPT][4][16];
+
+    uint nt = threadgroup_position_in_grid.x;
+    uint r_col = lane & 3u;
+    uint n0 = lane >> 2;
+    uint ks0 = 2u * r_col, ks1 = ks0 + 1u, ks2 = ks0 + 8u, ks3 = ks0 + 9u;
+
+    constexpr uint WPT = uint(16 * BITS);
+    constexpr uint K_DIM = uint(K_TILES) * 16u;
+    size_t tile_base = (size_t(expert) * size_t(N_TILES) + size_t(nt)) * size_t(K_TILES) * size_t(WPT);
+
+    float g0_0 = 0.0f, g0_1 = 0.0f, g0_2 = 0.0f, g0_3 = 0.0f;
+    float g1_0 = 0.0f, g1_1 = 0.0f, g1_2 = 0.0f, g1_3 = 0.0f;
+    float u0_0 = 0.0f, u0_1 = 0.0f, u0_2 = 0.0f, u0_3 = 0.0f;
+    float u1_0 = 0.0f, u1_1 = 0.0f, u1_2 = 0.0f, u1_3 = 0.0f;
+
+    for (uint kt = sg; kt < uint(K_TILES); kt += uint(SPT)) {
+        size_t kbase = size_t(kt) * 16u;
+        size_t toff = tile_base + size_t(kt) * size_t(WPT);
+        uint16_t gst[8], ust[8];
+        unpack_states8<BITS>(gate_trellis + toff, lane, gst);
+        unpack_states8<BITS>(up_trellis + toff, lane, ust);
+
+        float gw0 = float(dtab[uint(gst[0])]), gw1 = float(dtab[uint(gst[1])]);
+        float gw2 = float(dtab[uint(gst[2])]), gw3 = float(dtab[uint(gst[3])]);
+        float gw4 = float(dtab[uint(gst[4])]), gw5 = float(dtab[uint(gst[5])]);
+        float gw6 = float(dtab[uint(gst[6])]), gw7 = float(dtab[uint(gst[7])]);
+
+        float uw0 = float(dtab[uint(ust[0])]), uw1 = float(dtab[uint(ust[1])]);
+        float uw2 = float(dtab[uint(ust[2])]), uw3 = float(dtab[uint(ust[3])]);
+        float uw4 = float(dtab[uint(ust[4])]), uw5 = float(dtab[uint(ust[5])]);
+        float uw6 = float(dtab[uint(ust[6])]), uw7 = float(dtab[uint(ust[7])]);
+
+        const device half* xgr0 = xh_gate + size_t(y_row) * size_t(K_DIM) + kbase;
+        const device half* xur0 = xh_up + size_t(y_row) * size_t(K_DIM) + kbase;
+        float xg0 = float(xgr0[ks0]), xg1 = float(xgr0[ks1]), xg2 = float(xgr0[ks2]), xg3 = float(xgr0[ks3]);
+        float xu0 = float(xur0[ks0]), xu1 = float(xur0[ks1]), xu2 = float(xur0[ks2]), xu3 = float(xur0[ks3]);
+        g0_0 += gw0 * xg0 + gw1 * xg1 + gw2 * xg2 + gw3 * xg3;
+        g1_0 += gw4 * xg0 + gw5 * xg1 + gw6 * xg2 + gw7 * xg3;
+        u0_0 += uw0 * xu0 + uw1 * xu1 + uw2 * xu2 + uw3 * xu3;
+        u1_0 += uw4 * xu0 + uw5 * xu1 + uw6 * xu2 + uw7 * xu3;
+
+        if (nrows > 1) {
+            const device half* xgr1 = xgr0 + K_DIM;
+            const device half* xur1 = xur0 + K_DIM;
+            xg0 = float(xgr1[ks0]); xg1 = float(xgr1[ks1]); xg2 = float(xgr1[ks2]); xg3 = float(xgr1[ks3]);
+            xu0 = float(xur1[ks0]); xu1 = float(xur1[ks1]); xu2 = float(xur1[ks2]); xu3 = float(xur1[ks3]);
+            g0_1 += gw0 * xg0 + gw1 * xg1 + gw2 * xg2 + gw3 * xg3;
+            g1_1 += gw4 * xg0 + gw5 * xg1 + gw6 * xg2 + gw7 * xg3;
+            u0_1 += uw0 * xu0 + uw1 * xu1 + uw2 * xu2 + uw3 * xu3;
+            u1_1 += uw4 * xu0 + uw5 * xu1 + uw6 * xu2 + uw7 * xu3;
+        }
+        if (nrows > 2) {
+            const device half* xgr2 = xgr0 + 2u * K_DIM;
+            const device half* xur2 = xur0 + 2u * K_DIM;
+            xg0 = float(xgr2[ks0]); xg1 = float(xgr2[ks1]); xg2 = float(xgr2[ks2]); xg3 = float(xgr2[ks3]);
+            xu0 = float(xur2[ks0]); xu1 = float(xur2[ks1]); xu2 = float(xur2[ks2]); xu3 = float(xur2[ks3]);
+            g0_2 += gw0 * xg0 + gw1 * xg1 + gw2 * xg2 + gw3 * xg3;
+            g1_2 += gw4 * xg0 + gw5 * xg1 + gw6 * xg2 + gw7 * xg3;
+            u0_2 += uw0 * xu0 + uw1 * xu1 + uw2 * xu2 + uw3 * xu3;
+            u1_2 += uw4 * xu0 + uw5 * xu1 + uw6 * xu2 + uw7 * xu3;
+        }
+        if (nrows > 3) {
+            const device half* xgr3 = xgr0 + 3u * K_DIM;
+            const device half* xur3 = xur0 + 3u * K_DIM;
+            xg0 = float(xgr3[ks0]); xg1 = float(xgr3[ks1]); xg2 = float(xgr3[ks2]); xg3 = float(xgr3[ks3]);
+            xu0 = float(xur3[ks0]); xu1 = float(xur3[ks1]); xu2 = float(xur3[ks2]); xu3 = float(xur3[ks3]);
+            g0_3 += gw0 * xg0 + gw1 * xg1 + gw2 * xg2 + gw3 * xg3;
+            g1_3 += gw4 * xg0 + gw5 * xg1 + gw6 * xg2 + gw7 * xg3;
+            u0_3 += uw0 * xu0 + uw1 * xu1 + uw2 * xu2 + uw3 * xu3;
+            u1_3 += uw4 * xu0 + uw5 * xu1 + uw6 * xu2 + uw7 * xu3;
+        }
+    }
+
+    float g0a[4] = {g0_0, g0_1, g0_2, g0_3};
+    float g1a[4] = {g1_0, g1_1, g1_2, g1_3};
+    float u0a[4] = {u0_0, u0_1, u0_2, u0_3};
+    float u1a[4] = {u1_0, u1_1, u1_2, u1_3};
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < 4; ++r) {
+        if (r < nrows) {
+            g0a[r] += simd_shuffle_xor(g0a[r], 1); g0a[r] += simd_shuffle_xor(g0a[r], 2);
+            g1a[r] += simd_shuffle_xor(g1a[r], 1); g1a[r] += simd_shuffle_xor(g1a[r], 2);
+            u0a[r] += simd_shuffle_xor(u0a[r], 1); u0a[r] += simd_shuffle_xor(u0a[r], 2);
+            u1a[r] += simd_shuffle_xor(u1a[r], 1); u1a[r] += simd_shuffle_xor(u1a[r], 2);
+            if (r_col == 0u) {
+                part_g[sg][r][n0] = g0a[r];
+                part_g[sg][r][n0 + 8u] = g1a[r];
+                part_u[sg][r][n0] = u0a[r];
+                part_u[sg][r][n0 + 8u] = u1a[r];
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (lane < 16u) {
+        for (uint r = sg; r < uint(nrows); r += uint(SPT)) {
+            float sg_sum = 0.0f, su_sum = 0.0f;
+            for (int s = 0; s < SPT; ++s) {
+                sg_sum += part_g[s][r][lane];
+                su_sum += part_u[s][r][lane];
+            }
+            size_t out_idx = size_t(y_row + int(r)) * size_t(N_TILES * 16) + size_t(nt) * 16u + size_t(lane);
+            gate_rot[out_idx] = sg_sum;
+            up_rot[out_idx] = su_sum;
+        }
+    }
+"""
+
+_MOE_GROUPED_SINGLE_GEMV_SOURCE = """
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    int4 sc = reinterpret_cast<const device int4*>(sched)[threadgroup_position_in_grid.y];
+    int y_row = sc.x;
+    int expert = sc.y;
+    int nrows = sc.z;
+    if (nrows <= 0) {
+        return;
+    }
+
+    threadgroup float part_y[SPT][4][16];
+
+    uint nt = threadgroup_position_in_grid.x;
+    uint r_col = lane & 3u;
+    uint n0 = lane >> 2;
+    uint ks0 = 2u * r_col, ks1 = ks0 + 1u, ks2 = ks0 + 8u, ks3 = ks0 + 9u;
+
+    constexpr uint WPT = uint(16 * BITS);
+    constexpr uint K_DIM = uint(K_TILES) * 16u;
+    size_t tile_base = (size_t(expert) * size_t(N_TILES) + size_t(nt)) * size_t(K_TILES) * size_t(WPT);
+
+    float y0_0 = 0.0f, y0_1 = 0.0f, y0_2 = 0.0f, y0_3 = 0.0f;
+    float y1_0 = 0.0f, y1_1 = 0.0f, y1_2 = 0.0f, y1_3 = 0.0f;
+
+    for (uint kt = sg; kt < uint(K_TILES); kt += uint(SPT)) {
+        size_t kbase = size_t(kt) * 16u;
+        uint16_t st[8];
+        unpack_states8<BITS>(trellis + tile_base + size_t(kt) * size_t(WPT), lane, st);
+
+        float w0 = float(dtab[uint(st[0])]), w1 = float(dtab[uint(st[1])]);
+        float w2 = float(dtab[uint(st[2])]), w3 = float(dtab[uint(st[3])]);
+        float w4 = float(dtab[uint(st[4])]), w5 = float(dtab[uint(st[5])]);
+        float w6 = float(dtab[uint(st[6])]), w7 = float(dtab[uint(st[7])]);
+
+        const device half* xr0 = xh + size_t(y_row) * size_t(K_DIM) + kbase;
+        float x0 = float(xr0[ks0]), x1 = float(xr0[ks1]), x2 = float(xr0[ks2]), x3 = float(xr0[ks3]);
+        y0_0 += w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3;
+        y1_0 += w4 * x0 + w5 * x1 + w6 * x2 + w7 * x3;
+
+        if (nrows > 1) {
+            const device half* xr1 = xr0 + K_DIM;
+            x0 = float(xr1[ks0]); x1 = float(xr1[ks1]); x2 = float(xr1[ks2]); x3 = float(xr1[ks3]);
+            y0_1 += w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3;
+            y1_1 += w4 * x0 + w5 * x1 + w6 * x2 + w7 * x3;
+        }
+        if (nrows > 2) {
+            const device half* xr2 = xr0 + 2u * K_DIM;
+            x0 = float(xr2[ks0]); x1 = float(xr2[ks1]); x2 = float(xr2[ks2]); x3 = float(xr2[ks3]);
+            y0_2 += w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3;
+            y1_2 += w4 * x0 + w5 * x1 + w6 * x2 + w7 * x3;
+        }
+        if (nrows > 3) {
+            const device half* xr3 = xr0 + 3u * K_DIM;
+            x0 = float(xr3[ks0]); x1 = float(xr3[ks1]); x2 = float(xr3[ks2]); x3 = float(xr3[ks3]);
+            y0_3 += w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3;
+            y1_3 += w4 * x0 + w5 * x1 + w6 * x2 + w7 * x3;
+        }
+    }
+
+    float y0a[4] = {y0_0, y0_1, y0_2, y0_3};
+    float y1a[4] = {y1_0, y1_1, y1_2, y1_3};
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < 4; ++r) {
+        if (r < nrows) {
+            y0a[r] += simd_shuffle_xor(y0a[r], 1); y0a[r] += simd_shuffle_xor(y0a[r], 2);
+            y1a[r] += simd_shuffle_xor(y1a[r], 1); y1a[r] += simd_shuffle_xor(y1a[r], 2);
+            if (r_col == 0u) {
+                part_y[sg][r][n0] = y0a[r];
+                part_y[sg][r][n0 + 8u] = y1a[r];
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (lane < 16u) {
+        for (uint r = sg; r < uint(nrows); r += uint(SPT)) {
+            float acc = 0.0f;
+            for (int s = 0; s < SPT; ++s) {
+                acc += part_y[s][r][lane];
+            }
+            y_rot[size_t(y_row + int(r)) * size_t(N_TILES * 16) + size_t(nt) * 16u + size_t(lane)] = acc;
+        }
+    }
+"""
+
 _NAX_METAL_HEADER = _METAL_HEADER + """
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-
-template <int BM, typename OffPtr>
-inline bool exl3_schedule_row_tile(
-    OffPtr offsets,
-    int num_groups,
-    int M,
-    int tile,
-    uint simd_lane_id,
-    thread int& row,
-    thread int& group,
-    thread short& rows
-) {
-    int tiles_before = 0;
-    for (int e = 0; e < num_groups; e += 32) {
-        int g = e + int(simd_lane_id);
-        int start = M;
-        int end = M;
-        if (g < num_groups) {
-            start = offsets[g];
-            end = (g + 1 < num_groups) ? offsets[g + 1] : M;
-        }
-        int n = (end - start + BM - 1) / BM;
-        int tiles_through = tiles_before + simd_prefix_inclusive_sum(n);
-        ushort owner_lane = ushort(simd_sum(int(tiles_through <= tile)));
-        if (owner_lane < 32u) {
-            group = e + int(owner_lane);
-            row = simd_shuffle(start, owner_lane) +
-                (tile - simd_shuffle(tiles_through - n, owner_lane)) * BM;
-            rows = short(min(BM, simd_shuffle(end, owner_lane) - row));
-            return true;
-        }
-        tiles_before = simd_shuffle(tiles_through, ushort(31));
-    }
-    return false;
-}
 
 inline void exl3_nax_mma_16x32x16(
     thread vec<float, 8>& c0,
@@ -933,225 +1113,57 @@ inline void exl3_nax_mma_16x32x16(
 }
 """
 
-_NAX_GROUPED_GATE_UP_MM_SOURCE = """
-    uint tid = thread_position_in_threadgroup.x;
-    uint sg = simdgroup_index_in_threadgroup;
-    uint lane = thread_index_in_simdgroup;
-
-    int y_row = 0;
-    int group = 0;
-    short tgp_bm = 0;
-    if (!exl3_schedule_row_tile<BM>(
-            offsets, int(NUM_EXPERTS), int(M_PAIRS),
-            int(threadgroup_position_in_grid.y), lane,
-            y_row, group, tgp_bm)) {
-        return;
-    }
-
-    constexpr uint BK_PAD = 40u;
-    constexpr int TM = BM / 16;
-    constexpr uint WPT = uint(16 * BITS);
-    constexpr uint K_DIM = uint(K_TILES) * 16u;
-    constexpr uint N_DIM = uint(N_TILES) * 16u;
-
-    // >= 20.5 KiB (BM=16) / 23.0 KiB (BM=32) -> 2 TGs/core on M5 Ultra, zero spills.
-    threadgroup half vtab_tg[4096];
-    threadgroup half Ws_gate[64 * BK_PAD];
-    threadgroup half Ws_up[64 * BK_PAD];
-    threadgroup half Xs_gate[BM * BK_PAD];
-    threadgroup half Xs_up[BM * BK_PAD];
-
-    if (CODEBOOK == 0) {
-        for (uint i = tid; i < 4096u; i += 128u) {
-            vtab_tg[i] = vtab[i];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    uint side = sg >> 1;          // 0 = gate, 1 = up
-    uint col_sg = sg & 1u;        // 0 = cols 0..31, 1 = cols 32..63
-    uint sub_tid = tid & 63u;     // 0..63 within side
-    uint nt_base = threadgroup_position_in_grid.x * 4u;
-
-    short qid = short(lane >> 2);
-    short fm = ((qid & 4) | (short(lane >> 1) & 3));
-    short fn = ((qid & 2) | short(lane & 1u)) * 4;
-
-    uint r_col = lane & 3u;
-    uint n0 = 2u * (lane >> 3) + ((lane >> 2) & 1u);
-    uint ks[4] = {2u * r_col, 2u * r_col + 1u, 2u * r_col + 8u, 2u * r_col + 9u};
-
-    const device int16_t* my_trellis = (side == 0u) ? gate_trellis : up_trellis;
-    const device half* my_x = (side == 0u) ? xh_gate : xh_up;
-    threadgroup half* my_Ws = (side == 0u) ? Ws_gate : Ws_up;
-    threadgroup half* my_Xs = (side == 0u) ? Xs_gate : Xs_up;
-
-    vec<float, 8> c0[TM];
-    vec<float, 8> c1[TM];
-    for (int m = 0; m < TM; ++m) {
-        c0[m] = vec<float, 8>(0.0f);
-        c1[m] = vec<float, 8>(0.0f);
-    }
-
-    uint x_col4 = (sub_tid & 7u) * 4u;
-    uint x_r0 = sub_tid >> 3;
-
-    for (uint kt_base = 0u; kt_base < uint(K_TILES); kt_base += 2u) {
-        size_t k_off = size_t(kt_base) * 16u + size_t(x_col4);
-        for (uint r = x_r0; r < uint(BM); r += 8u) {
-            vec<half, 4> xv = (int(r) < int(tgp_bm))
-                ? *reinterpret_cast<const device vec<half, 4>*>(
-                      my_x + size_t(y_row + int(r)) * size_t(K_DIM) + k_off)
-                : vec<half, 4>(half(0.0f));
-            *reinterpret_cast<threadgroup vec<half, 4>*>(
-                my_Xs + r * BK_PAD + x_col4) = xv;
-        }
-
-        for (uint idx = col_sg; idx < 8u; idx += 2u) {
-            uint nl = idx >> 1;
-            uint kl = idx & 1u;
-            uint nt = nt_base + nl;
-            uint kt = kt_base + kl;
-            threadgroup half* ws_tile = my_Ws + (nl * 16u) * BK_PAD + kl * 16u;
-            if (nt < uint(N_TILES) && kt < uint(K_TILES)) {
-                size_t tile_idx = (size_t(group) * size_t(N_TILES) + size_t(nt)) * size_t(K_TILES) + size_t(kt);
-                uint16_t st[8];
-                unpack_states8<BITS>(my_trellis + tile_idx * size_t(WPT), lane, st);
-                for (int j = 0; j < 4; ++j) {
-                    ws_tile[n0 * BK_PAD + ks[j]] =
-                        decode_trellis_half<CODEBOOK, BITS>(st[j], vtab_tg, dtab);
-                    ws_tile[(n0 + 8u) * BK_PAD + ks[j]] =
-                        decode_trellis_half<CODEBOOK, BITS>(st[j + 4], vtab_tg, dtab);
-                }
-            } else {
-                for (int j = 0; j < 4; ++j) {
-                    ws_tile[n0 * BK_PAD + ks[j]] = half(0.0f);
-                    ws_tile[(n0 + 8u) * BK_PAD + ks[j]] = half(0.0f);
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        uint sg_n = col_sg * 32u;
-        for (uint kl = 0u; kl < 2u; ++kl) {
-            uint k_sub = kl * 16u + uint(fn);
-            const threadgroup half* p0 = my_Ws + (sg_n + uint(fm)) * BK_PAD + k_sub;
-            const threadgroup half* p1 = p0 + 16u * BK_PAD;
-            vec<half, 4> b0_lo = *reinterpret_cast<const threadgroup vec<half, 4>*>(p0);
-            vec<half, 4> b0_hi = *reinterpret_cast<const threadgroup vec<half, 4>*>(p0 + 8u * BK_PAD);
-            vec<half, 4> b1_lo = *reinterpret_cast<const threadgroup vec<half, 4>*>(p1);
-            vec<half, 4> b1_hi = *reinterpret_cast<const threadgroup vec<half, 4>*>(p1 + 8u * BK_PAD);
-            vec<half, 8> b0 = vec<half, 8>(b0_lo[0], b0_lo[1], b0_lo[2], b0_lo[3],
-                                           b0_hi[0], b0_hi[1], b0_hi[2], b0_hi[3]);
-            vec<half, 8> b1 = vec<half, 8>(b1_lo[0], b1_lo[1], b1_lo[2], b1_lo[3],
-                                           b1_hi[0], b1_hi[1], b1_hi[2], b1_hi[3]);
-            for (int m = 0; m < TM; ++m) {
-                if (m * 16 < int(tgp_bm)) {
-                    const threadgroup half* xp = my_Xs + (uint(m * 16) + uint(fm)) * BK_PAD + k_sub;
-                    vec<half, 4> a_lo = *reinterpret_cast<const threadgroup vec<half, 4>*>(xp);
-                    vec<half, 4> a_hi = *reinterpret_cast<const threadgroup vec<half, 4>*>(xp + 8u * BK_PAD);
-                    vec<half, 8> a = vec<half, 8>(a_lo[0], a_lo[1], a_lo[2], a_lo[3],
-                                                  a_hi[0], a_hi[1], a_hi[2], a_hi[3]);
-                    exl3_nax_mma_16x32x16(c0[m], c1[m], a, b0, b1);
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    device float* my_out = (side == 0u) ? gate_rot : up_rot;
-    uint out_col0 = nt_base * 16u + col_sg * 32u + uint(fn);
-    uint out_col1 = out_col0 + 16u;
-    for (int m = 0; m < TM; ++m) {
-        for (int ri = 0; ri < 2; ++ri) {
-            int r_local = m * 16 + int(fm) + ri * 8;
-            if (r_local < int(tgp_bm)) {
-                device float* row_ptr = my_out + size_t(y_row + r_local) * size_t(N_DIM);
-                if (out_col0 + 4u <= N_DIM) {
-                    *reinterpret_cast<device vec<float, 4>*>(row_ptr + out_col0) =
-                        vec<float, 4>(c0[m][ri * 4 + 0], c0[m][ri * 4 + 1],
-                                      c0[m][ri * 4 + 2], c0[m][ri * 4 + 3]);
-                }
-                if (out_col1 + 4u <= N_DIM) {
-                    *reinterpret_cast<device vec<float, 4>*>(row_ptr + out_col1) =
-                        vec<float, 4>(c1[m][ri * 4 + 0], c1[m][ri * 4 + 1],
-                                      c1[m][ri * 4 + 2], c1[m][ri * 4 + 3]);
-                }
-            }
-        }
-    }
-"""
-
 _NAX_GROUPED_SINGLE_MM_SOURCE = """
     uint tid = thread_position_in_threadgroup.x;
     uint sg = simdgroup_index_in_threadgroup;
     uint lane = thread_index_in_simdgroup;
 
-    int y_row = 0;
-    int group = 0;
-    short tgp_bm = 0;
-    if (!exl3_schedule_row_tile<BM>(
-            offsets, int(NUM_EXPERTS), int(M_PAIRS),
-            int(threadgroup_position_in_grid.y), lane,
-            y_row, group, tgp_bm)) {
+    int4 sc = reinterpret_cast<const device int4*>(sched)[threadgroup_position_in_grid.y];
+    int y_row = sc.x;
+    int group = sc.y;
+    short tgp_bm = short(sc.z);
+    if (tgp_bm <= 0) {
         return;
     }
 
-    constexpr uint BK_PAD = 40u;
-    constexpr uint BN_TILES = uint(BN / 16);
+    constexpr uint BK_PAD = 72u;
     constexpr uint WPT = uint(16 * BITS);
     constexpr uint K_DIM = uint(K_TILES) * 16u;
     constexpr uint N_DIM = uint(N_TILES) * 16u;
-    // Ensure >= 17,408 B TG SRAM on M5 Ultra (BM=16,BN=128 -> 19.25 KiB; BM=32,BN=64 -> 17.5 KiB)
-    constexpr uint PAD_HALFS = (BN == 64) ? 1024u : 64u;
 
+    // 8,192 B (vtab_tg) + 9,216 B (Ws[64 * 72]) = 17,408 B (>= 17.0 KiB -> 2 TGs/core on M5 Ultra, zero spills)
     threadgroup half vtab_tg[4096];
-    threadgroup half Ws[BN * BK_PAD];
-    threadgroup half Xs[BM * BK_PAD];
-    threadgroup half _sram_pad[PAD_HALFS];
-    if (tid == 0u) {
-        _sram_pad[0] = half(0.0f);
-    }
+    threadgroup half Ws[64 * BK_PAD];
 
     if (CODEBOOK == 0) {
-        for (uint i = tid; i < 4096u; i += 128u) {
-            vtab_tg[i] = vtab[i];
-        }
+        const device uint4* vsrc = reinterpret_cast<const device uint4*>(vtab);
+        threadgroup uint4* vdst = reinterpret_cast<threadgroup uint4*>(vtab_tg);
+        vdst[tid + 0u] = vsrc[tid + 0u];
+        vdst[tid + 128u] = vsrc[tid + 128u];
+        vdst[tid + 256u] = vsrc[tid + 256u];
+        vdst[tid + 384u] = vsrc[tid + 384u];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    uint nt_base = threadgroup_position_in_grid.x * BN_TILES;
-    uint sg_m = (sg / uint(WN)) * 16u;
-    uint sg_n = (sg % uint(WN)) * 32u;
+    uint nt_base = threadgroup_position_in_grid.x * 4u;
+    uint sg_m = (sg >> 1) * 16u;
+    uint sg_n = (sg & 1u) * 32u;
 
     short qid = short(lane >> 2);
     short fm = ((qid & 4) | (short(lane >> 1) & 3));
     short fn = ((qid & 2) | short(lane & 1u)) * 4;
 
     uint r_col = lane & 3u;
-    uint n0 = 2u * (lane >> 3) + ((lane >> 2) & 1u);
+    uint n0 = lane >> 2;
     uint ks[4] = {2u * r_col, 2u * r_col + 1u, 2u * r_col + 8u, 2u * r_col + 9u};
 
     vec<float, 8> c0 = vec<float, 8>(0.0f);
     vec<float, 8> c1 = vec<float, 8>(0.0f);
 
-    uint x_col4 = (tid & 7u) * 4u;
-    uint x_r0 = tid >> 3;  // 0..15
-
-    for (uint kt_base = 0u; kt_base < uint(K_TILES); kt_base += 2u) {
-        size_t k_off = size_t(kt_base) * 16u + size_t(x_col4);
-        for (uint r = x_r0; r < uint(BM); r += 16u) {
-            vec<half, 4> xv = (int(r) < int(tgp_bm))
-                ? *reinterpret_cast<const device vec<half, 4>*>(
-                      xh + size_t(y_row + int(r)) * size_t(K_DIM) + k_off)
-                : vec<half, 4>(half(0.0f));
-            *reinterpret_cast<threadgroup vec<half, 4>*>(
-                Xs + r * BK_PAD + x_col4) = xv;
-        }
-
-        for (uint idx = sg; idx < BN_TILES * 2u; idx += 4u) {
-            uint nl = idx >> 1;
-            uint kl = idx & 1u;
+    for (uint kt_base = 0u; kt_base < uint(K_TILES); kt_base += 4u) {
+        #pragma clang loop unroll(full)
+        for (uint nl = 0u; nl < 4u; ++nl) {
+            uint kl = sg;
             uint nt = nt_base + nl;
             uint kt = kt_base + kl;
             threadgroup half* ws_tile = Ws + (nl * 16u) * BK_PAD + kl * 16u;
@@ -1175,24 +1187,34 @@ _NAX_GROUPED_SINGLE_MM_SOURCE = """
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (int(sg_m) < int(tgp_bm)) {
-            for (uint kl = 0u; kl < 2u; ++kl) {
+            int r0 = int(sg_m) + int(fm);
+            int r1 = r0 + 8;
+            for (uint kl = 0u; kl < 4u; ++kl) {
                 uint k_sub = kl * 16u + uint(fn);
-                const threadgroup half* p0 = Ws + (sg_n + uint(fm)) * BK_PAD + k_sub;
-                const threadgroup half* p1 = p0 + 16u * BK_PAD;
-                vec<half, 4> b0_lo = *reinterpret_cast<const threadgroup vec<half, 4>*>(p0);
-                vec<half, 4> b0_hi = *reinterpret_cast<const threadgroup vec<half, 4>*>(p0 + 8u * BK_PAD);
-                vec<half, 4> b1_lo = *reinterpret_cast<const threadgroup vec<half, 4>*>(p1);
-                vec<half, 4> b1_hi = *reinterpret_cast<const threadgroup vec<half, 4>*>(p1 + 8u * BK_PAD);
-                vec<half, 8> b0 = vec<half, 8>(b0_lo[0], b0_lo[1], b0_lo[2], b0_lo[3],
-                                               b0_hi[0], b0_hi[1], b0_hi[2], b0_hi[3]);
-                vec<half, 8> b1 = vec<half, 8>(b1_lo[0], b1_lo[1], b1_lo[2], b1_lo[3],
-                                               b1_hi[0], b1_hi[1], b1_hi[2], b1_hi[3]);
-                const threadgroup half* xp = Xs + (sg_m + uint(fm)) * BK_PAD + k_sub;
-                vec<half, 4> a_lo = *reinterpret_cast<const threadgroup vec<half, 4>*>(xp);
-                vec<half, 4> a_hi = *reinterpret_cast<const threadgroup vec<half, 4>*>(xp + 8u * BK_PAD);
-                vec<half, 8> a = vec<half, 8>(a_lo[0], a_lo[1], a_lo[2], a_lo[3],
-                                              a_hi[0], a_hi[1], a_hi[2], a_hi[3]);
-                exl3_nax_mma_16x32x16(c0, c1, a, b0, b1);
+                size_t k_glob = size_t(kt_base) * 16u + size_t(k_sub);
+                if (k_glob < size_t(K_DIM)) {
+                    const threadgroup half* p0 = Ws + (sg_n + uint(fm)) * BK_PAD + k_sub;
+                    const threadgroup half* p1 = p0 + 16u * BK_PAD;
+                    vec<half, 4> b0_lo = *reinterpret_cast<const threadgroup vec<half, 4>*>(p0);
+                    vec<half, 4> b0_hi = *reinterpret_cast<const threadgroup vec<half, 4>*>(p0 + 8u * BK_PAD);
+                    vec<half, 4> b1_lo = *reinterpret_cast<const threadgroup vec<half, 4>*>(p1);
+                    vec<half, 4> b1_hi = *reinterpret_cast<const threadgroup vec<half, 4>*>(p1 + 8u * BK_PAD);
+                    vec<half, 8> b0 = vec<half, 8>(b0_lo[0], b0_lo[1], b0_lo[2], b0_lo[3],
+                                                   b0_hi[0], b0_hi[1], b0_hi[2], b0_hi[3]);
+                    vec<half, 8> b1 = vec<half, 8>(b1_lo[0], b1_lo[1], b1_lo[2], b1_lo[3],
+                                                   b1_hi[0], b1_hi[1], b1_hi[2], b1_hi[3]);
+                    vec<half, 4> a_lo = (r0 < int(tgp_bm))
+                        ? *reinterpret_cast<const device vec<half, 4>*>(
+                              xh + size_t(y_row + r0) * size_t(K_DIM) + k_glob)
+                        : vec<half, 4>(half(0.0f));
+                    vec<half, 4> a_hi = (r1 < int(tgp_bm))
+                        ? *reinterpret_cast<const device vec<half, 4>*>(
+                              xh + size_t(y_row + r1) * size_t(K_DIM) + k_glob)
+                        : vec<half, 4>(half(0.0f));
+                    vec<half, 8> a = vec<half, 8>(a_lo[0], a_lo[1], a_lo[2], a_lo[3],
+                                                  a_hi[0], a_hi[1], a_hi[2], a_hi[3]);
+                    exl3_nax_mma_16x32x16(c0, c1, a, b0, b1);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1264,7 +1286,7 @@ def _moe_pre_had_dual_kernel():
 def _moe_gate_up_gemv_kernel():
     return mx.fast.metal_kernel(
         name="exl3_moe_gate_up_gemv",
-        input_names=["xh_gate", "xh_up", "inds", "gate_trellis", "up_trellis", "vtab", "dtab"],
+        input_names=["xh_gate", "xh_up", "inds", "gate_trellis", "up_trellis", "dtab"],
         output_names=["gate_rot", "up_rot"],
         header=_METAL_HEADER,
         source=_MOE_GATE_UP_GEMV_SOURCE,
@@ -1286,7 +1308,7 @@ def _moe_mid_act_had_kernel():
 def _single_gemv_kernel():
     return mx.fast.metal_kernel(
         name="exl3_single_gemv",
-        input_names=["xh", "inds", "trellis", "vtab", "dtab"],
+        input_names=["xh", "inds", "trellis", "dtab"],
         output_names=["y_rot"],
         header=_METAL_HEADER,
         source=_MOE_SINGLE_GEMV_SOURCE,
@@ -1349,13 +1371,35 @@ def _post_had_combine_sorted_kernel():
 
 
 @lru_cache(maxsize=1)
-def _nax_grouped_gate_up_mm_kernel():
+def _tile_schedule_kernel():
     return mx.fast.metal_kernel(
-        name="exl3_nax_grouped_gate_up_mm",
-        input_names=["xh_gate", "xh_up", "offsets", "gate_trellis", "up_trellis", "vtab", "dtab"],
+        name="exl3_tile_schedule",
+        input_names=["offsets"],
+        output_names=["sched"],
+        header=_METAL_HEADER,
+        source=_TILE_SCHEDULE_SOURCE,
+    )
+
+
+@lru_cache(maxsize=1)
+def _moe_grouped_gate_up_gemv_kernel():
+    return mx.fast.metal_kernel(
+        name="exl3_moe_grouped_gate_up_gemv",
+        input_names=["xh_gate", "xh_up", "sched", "gate_trellis", "up_trellis", "dtab"],
         output_names=["gate_rot", "up_rot"],
-        header=_NAX_METAL_HEADER,
-        source=_NAX_GROUPED_GATE_UP_MM_SOURCE,
+        header=_METAL_HEADER,
+        source=_MOE_GROUPED_GATE_UP_GEMV_SOURCE,
+    )
+
+
+@lru_cache(maxsize=1)
+def _grouped_single_gemv_kernel():
+    return mx.fast.metal_kernel(
+        name="exl3_grouped_single_gemv",
+        input_names=["xh", "sched", "trellis", "dtab"],
+        output_names=["y_rot"],
+        header=_METAL_HEADER,
+        source=_MOE_GROUPED_SINGLE_GEMV_SOURCE,
     )
 
 
@@ -1363,7 +1407,7 @@ def _nax_grouped_gate_up_mm_kernel():
 def _nax_grouped_single_mm_kernel():
     return mx.fast.metal_kernel(
         name="exl3_nax_grouped_single_mm",
-        input_names=["xh", "offsets", "trellis", "vtab", "dtab"],
+        input_names=["xh", "sched", "trellis", "vtab", "dtab"],
         output_names=["y_rot"],
         header=_NAX_METAL_HEADER,
         source=_NAX_GROUPED_SINGLE_MM_SOURCE,
@@ -1506,14 +1550,12 @@ def exl3_linear_forward(
             output_shapes=[(rows, in_features)],
             output_dtypes=[mx.float16],
         )
-        vtab = lut_e4m3_value_table_f16()
-        dtab = direct_table_f16(cb, bits) if cb != LUT_E4M3 else vtab
-        spt = 4 if kt >= 4 else 1
+        dtab = direct_table_f16(cb, bits)
+        spt = 8 if kt >= 8 else (4 if kt >= 4 else 1)
         (y_rot,) = _single_gemv_kernel()(
-            inputs=[xh, dummy_inds, trellis[None, ...], vtab, dtab],
+            inputs=[xh, dummy_inds, trellis[None, ...], dtab],
             template=[
                 ("INDEXED", False),
-                ("CODEBOOK", CODEBOOK_IDS[cb]),
                 ("BITS", bits),
                 ("N_TILES", nt),
                 ("K_TILES", kt),
@@ -1562,22 +1604,28 @@ def exl3_linear_forward(
         )
         vtab = lut_e4m3_value_table_f16()
         dtab = direct_table_f16(cb, bits) if cb != LUT_E4M3 else vtab
-        bm, bn, wm, wn = (32, 64, 2, 2) if rows > 64 else (16, 128, 1, 4)
-        n_blocks = (out_features + bn - 1) // bn
-        m_tiles = (rows + bm - 1) // bm
+        n_blocks = (out_features + 63) // 64
+        m_tiles = (rows + 31) // 32
+        (sched,) = _tile_schedule_kernel()(
+            inputs=[_zero_offset_i32()],
+            template=[
+                ("NUM_EXPERTS", 1),
+                ("M_PAIRS", rows),
+                ("BM", 32),
+                ("MAX_TILES", m_tiles),
+            ],
+            grid=(32, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(m_tiles, 4)],
+            output_dtypes=[mx.int32],
+        )
         (y_rot,) = _nax_grouped_single_mm_kernel()(
-            inputs=[xh, _zero_offset_i32(), trellis[None, ...], vtab, dtab],
+            inputs=[xh, sched, trellis[None, ...], vtab, dtab],
             template=[
                 ("CODEBOOK", CODEBOOK_IDS[cb]),
                 ("BITS", bits),
                 ("N_TILES", nt),
                 ("K_TILES", kt),
-                ("M_PAIRS", rows),
-                ("NUM_EXPERTS", 1),
-                ("BM", bm),
-                ("BN", bn),
-                ("WM", wm),
-                ("WN", wn),
             ],
             grid=(n_blocks * 128, m_tiles, 1),
             threadgroup=(128, 1, 1),
@@ -1676,14 +1724,12 @@ def exl3_switch_linear_forward(
             output_shapes=[(pairs, in_features)],
             output_dtypes=[mx.float16],
         )
-        vtab = lut_e4m3_value_table_f16()
-        dtab = direct_table_f16(cb, bits) if cb != LUT_E4M3 else vtab
-        spt = 4 if kt >= 4 else 1
+        dtab = direct_table_f16(cb, bits)
+        spt = 8 if kt >= 8 else (4 if kt >= 4 else 1)
         (y_rot,) = _single_gemv_kernel()(
-            inputs=[xh, idx_flat, trellis, vtab, dtab],
+            inputs=[xh, idx_flat, trellis, dtab],
             template=[
                 ("INDEXED", True),
-                ("CODEBOOK", CODEBOOK_IDS[cb]),
                 ("BITS", bits),
                 ("N_TILES", nt),
                 ("K_TILES", kt),
@@ -1750,30 +1796,66 @@ def exl3_switch_linear_forward(
             output_shapes=[(pairs, in_features)],
             output_dtypes=[mx.float16],
         )
-        vtab = lut_e4m3_value_table_f16()
-        dtab = direct_table_f16(cb, bits) if cb != LUT_E4M3 else vtab
-        bm, bn, wm, wn = (32, 64, 2, 2) if pairs > 1024 else (16, 128, 1, 4)
-        n_blocks = (out_features + bn - 1) // bn
-        max_row_tiles = min(pairs, (pairs // bm) + min(pairs, num_experts))
-        (y_rot_sorted,) = _nax_grouped_single_mm_kernel()(
-            inputs=[xh_sorted, offsets, trellis, vtab, dtab],
-            template=[
-                ("CODEBOOK", CODEBOOK_IDS[cb]),
-                ("BITS", bits),
-                ("N_TILES", nt),
-                ("K_TILES", kt),
-                ("M_PAIRS", pairs),
-                ("NUM_EXPERTS", num_experts),
-                ("BM", bm),
-                ("BN", bn),
-                ("WM", wm),
-                ("WN", wn),
-            ],
-            grid=(n_blocks * 128, max_row_tiles, 1),
-            threadgroup=(128, 1, 1),
-            output_shapes=[(pairs, out_features)],
-            output_dtypes=[mx.float32],
-        )
+        if pairs < 2 * num_experts and pairs <= 256:
+            dtab = direct_table_f16(cb, bits)
+            spt = 8 if kt >= 8 else (4 if kt >= 4 else 1)
+            (sched,) = _tile_schedule_kernel()(
+                inputs=[offsets],
+                template=[
+                    ("NUM_EXPERTS", num_experts),
+                    ("M_PAIRS", pairs),
+                    ("BM", 4),
+                    ("MAX_TILES", pairs),
+                ],
+                grid=(32, 1, 1),
+                threadgroup=(32, 1, 1),
+                output_shapes=[(pairs, 4)],
+                output_dtypes=[mx.int32],
+            )
+            (y_rot_sorted,) = _grouped_single_gemv_kernel()(
+                inputs=[xh_sorted, sched, trellis, dtab],
+                template=[
+                    ("BITS", bits),
+                    ("N_TILES", nt),
+                    ("K_TILES", kt),
+                    ("SPT", spt),
+                ],
+                grid=(nt * 32 * spt, pairs, 1),
+                threadgroup=(32 * spt, 1, 1),
+                output_shapes=[(pairs, out_features)],
+                output_dtypes=[mx.float32],
+            )
+        else:
+            vtab = lut_e4m3_value_table_f16()
+            dtab = direct_table_f16(cb, bits) if cb != LUT_E4M3 else vtab
+            n_blocks = (out_features + 63) // 64
+            max_row_tiles = min(pairs, (pairs // 32) + min(pairs, num_experts))
+            (sched,) = _tile_schedule_kernel()(
+                inputs=[offsets],
+                template=[
+                    ("NUM_EXPERTS", num_experts),
+                    ("M_PAIRS", pairs),
+                    ("BM", 32),
+                    ("MAX_TILES", max_row_tiles),
+                ],
+                grid=(32, 1, 1),
+                threadgroup=(32, 1, 1),
+                output_shapes=[(max_row_tiles, 4)],
+                output_dtypes=[mx.int32],
+            )
+            (y_rot_sorted,) = _nax_grouped_single_mm_kernel()(
+                inputs=[xh_sorted, sched, trellis, vtab, dtab],
+                template=[
+                    ("CODEBOOK", CODEBOOK_IDS[cb]),
+                    ("BITS", bits),
+                    ("N_TILES", nt),
+                    ("K_TILES", kt),
+                ],
+                grid=(n_blocks * 128, max_row_tiles, 1),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(pairs, out_features)],
+                output_dtypes=[mx.float32],
+            )
         (y,) = _post_had_combine_sorted_kernel()(
             inputs=[y_rot_sorted, inv_order, idx_flat, _dummy_f32(), svh],
             template=[
@@ -1865,7 +1947,6 @@ def exl3_switch_linear_forward(
 
 @lru_cache(maxsize=64)
 def _compiled_moe_fused_fn(
-    codebook_id: int,
     bits: int,
     act_id: int,
     beta: float,
@@ -1879,8 +1960,8 @@ def _compiled_moe_fused_fn(
     lbeta_s = scalar(lbeta)
     ht = h_dim // 16
     it = i_dim // 16
-    spt_gu = 4 if ht >= 4 else 1
-    spt_dn = 4 if it >= 4 else 1
+    spt_gu = 8 if ht >= 8 else (4 if ht >= 4 else 1)
+    spt_dn = 8 if it >= 8 else (4 if it >= 4 else 1)
 
     def run(
         x2d,
@@ -1895,7 +1976,6 @@ def _compiled_moe_fused_fn(
         down_trellis,
         down_suh,
         down_svh,
-        vtab,
         dtab,
     ):
         tokens = x2d.shape[0]
@@ -1911,9 +1991,8 @@ def _compiled_moe_fused_fn(
             output_dtypes=[mx.float16, mx.float16],
         )
         gate_rot, up_rot = _moe_gate_up_gemv_kernel()(
-            inputs=[xh_gate, xh_up, inds_flat, gate_trellis, up_trellis, vtab, dtab],
+            inputs=[xh_gate, xh_up, inds_flat, gate_trellis, up_trellis, dtab],
             template=[
-                ("CODEBOOK", codebook_id),
                 ("BITS", bits),
                 ("N_TILES", it),
                 ("K_TILES", ht),
@@ -1933,10 +2012,9 @@ def _compiled_moe_fused_fn(
             output_dtypes=[mx.float16],
         )
         (y_rot,) = _single_gemv_kernel()(
-            inputs=[h_rot, inds_flat, down_trellis, vtab, dtab],
+            inputs=[h_rot, inds_flat, down_trellis, dtab],
             template=[
                 ("INDEXED", True),
-                ("CODEBOOK", codebook_id),
                 ("BITS", bits),
                 ("N_TILES", ht),
                 ("K_TILES", it),
@@ -1953,6 +2031,133 @@ def _compiled_moe_fused_fn(
             template=[
                 ("OUT_T", out_dtype),
                 ("COMBINE", combine),
+                ("INDEXED", True),
+                ("TOP_K", top_k),
+                ("N_DIM", h_dim),
+            ],
+            grid=((h_dim // HAD_BLOCK) * 32, rows_out, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(rows_out, h_dim)],
+            output_dtypes=[out_dtype],
+        )
+        return out
+
+    return mx.compile(run)
+
+
+@lru_cache(maxsize=64)
+def _compiled_moe_grouped_gemv_fn(
+    bits: int,
+    act_id: int,
+    beta: float,
+    lbeta: float,
+    num_experts: int,
+    h_dim: int,
+    i_dim: int,
+    top_k: int,
+    combine: bool,
+):
+    beta_s = scalar(beta)
+    lbeta_s = scalar(lbeta)
+    ht = h_dim // 16
+    it = i_dim // 16
+    spt_gu = 8 if ht >= 8 else (4 if ht >= 4 else 1)
+    spt_dn = 8 if it >= 8 else (4 if it >= 4 else 1)
+    off_grid_x = ((num_experts + 127) // 128) * 128
+
+    def run(
+        x2d,
+        inds_flat,
+        scores_flat,
+        gate_trellis,
+        gate_suh,
+        gate_svh,
+        up_trellis,
+        up_suh,
+        up_svh,
+        down_trellis,
+        down_suh,
+        down_svh,
+        dtab,
+    ):
+        tokens = x2d.shape[0]
+        pairs = inds_flat.size
+        out_dtype = mx.result_type(x2d.dtype, scores_flat.dtype) if combine else x2d.dtype
+
+        order = mx.argsort(inds_flat).astype(mx.uint32)
+        inv_order = mx.argsort(order).astype(mx.uint32)
+        sorted_inds = inds_flat[order]
+
+        (offsets,) = _expert_offsets_kernel()(
+            inputs=[sorted_inds],
+            template=[("M_PAIRS", pairs), ("NUM_EXPERTS", num_experts)],
+            grid=(off_grid_x, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(num_experts,)],
+            output_dtypes=[mx.int32],
+        )
+        (sched,) = _tile_schedule_kernel()(
+            inputs=[offsets],
+            template=[
+                ("NUM_EXPERTS", num_experts),
+                ("M_PAIRS", pairs),
+                ("BM", 4),
+                ("MAX_TILES", pairs),
+            ],
+            grid=(32, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(pairs, 4)],
+            output_dtypes=[mx.int32],
+        )
+        xh_gate, xh_up = _moe_pre_had_dual_sorted_kernel()(
+            inputs=[x2d, order, sorted_inds, gate_suh, up_suh],
+            template=[("TOP_K", top_k), ("H", h_dim)],
+            grid=((h_dim // HAD_BLOCK) * 32, pairs, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(pairs, h_dim), (pairs, h_dim)],
+            output_dtypes=[mx.float16, mx.float16],
+        )
+        gate_rot, up_rot = _moe_grouped_gate_up_gemv_kernel()(
+            inputs=[xh_gate, xh_up, sched, gate_trellis, up_trellis, dtab],
+            template=[
+                ("BITS", bits),
+                ("N_TILES", it),
+                ("K_TILES", ht),
+                ("SPT", spt_gu),
+            ],
+            grid=(it * 32 * spt_gu, pairs, 1),
+            threadgroup=(32 * spt_gu, 1, 1),
+            output_shapes=[(pairs, i_dim), (pairs, i_dim)],
+            output_dtypes=[mx.float32, mx.float32],
+        )
+        (h_rot,) = _moe_mid_act_had_kernel()(
+            inputs=[gate_rot, up_rot, sorted_inds, gate_svh, up_svh, down_suh, beta_s, lbeta_s],
+            template=[("ACT", act_id), ("I_DIM", i_dim)],
+            grid=((i_dim // HAD_BLOCK) * 32, pairs, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(pairs, i_dim)],
+            output_dtypes=[mx.float16],
+        )
+        (y_rot_sorted,) = _grouped_single_gemv_kernel()(
+            inputs=[h_rot, sched, down_trellis, dtab],
+            template=[
+                ("BITS", bits),
+                ("N_TILES", ht),
+                ("K_TILES", it),
+                ("SPT", spt_dn),
+            ],
+            grid=(ht * 32 * spt_dn, pairs, 1),
+            threadgroup=(32 * spt_dn, 1, 1),
+            output_shapes=[(pairs, h_dim)],
+            output_dtypes=[mx.float32],
+        )
+        rows_out = tokens if combine else pairs
+        (out,) = _post_had_combine_sorted_kernel()(
+            inputs=[y_rot_sorted, inv_order, inds_flat, scores_flat, down_svh],
+            template=[
+                ("OUT_T", out_dtype),
+                ("COMBINE", combine),
+                ("SORTED", True),
                 ("INDEXED", True),
                 ("TOP_K", top_k),
                 ("N_DIM", h_dim),
@@ -1985,6 +2190,8 @@ def _compiled_moe_nax_grouped_fn(
     ht = h_dim // 16
     it = i_dim // 16
     off_grid_x = ((num_experts + 127) // 128) * 128
+    gu_n_blocks = (i_dim + 63) // 64
+    dn_n_blocks = (h_dim + 63) // 64
 
     def run(
         x2d,
@@ -2018,6 +2225,20 @@ def _compiled_moe_nax_grouped_fn(
             output_shapes=[(num_experts,)],
             output_dtypes=[mx.int32],
         )
+        max_tiles = min(pairs, (pairs // 32) + min(pairs, num_experts))
+        (sched,) = _tile_schedule_kernel()(
+            inputs=[offsets],
+            template=[
+                ("NUM_EXPERTS", num_experts),
+                ("M_PAIRS", pairs),
+                ("BM", 32),
+                ("MAX_TILES", max_tiles),
+            ],
+            grid=(32, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(max_tiles, 4)],
+            output_dtypes=[mx.int32],
+        )
         xh_gate, xh_up = _moe_pre_had_dual_sorted_kernel()(
             inputs=[x2d, order, sorted_inds, gate_suh, up_suh],
             template=[("TOP_K", top_k), ("H", h_dim)],
@@ -2027,24 +2248,27 @@ def _compiled_moe_nax_grouped_fn(
             output_dtypes=[mx.float16, mx.float16],
         )
 
-        bm_gu = 32 if pairs > 1024 else 16
-        max_tiles_gu = min(pairs, (pairs // bm_gu) + min(pairs, num_experts))
-        gu_n_blocks = (i_dim + 63) // 64
-        gate_rot, up_rot = _nax_grouped_gate_up_mm_kernel()(
-            inputs=[xh_gate, xh_up, offsets, gate_trellis, up_trellis, vtab, dtab],
-            template=[
-                ("CODEBOOK", codebook_id),
-                ("BITS", bits),
-                ("N_TILES", it),
-                ("K_TILES", ht),
-                ("M_PAIRS", pairs),
-                ("NUM_EXPERTS", num_experts),
-                ("BM", bm_gu),
-            ],
-            grid=(gu_n_blocks * 128, max_tiles_gu, 1),
+        mm_tmpl = [
+            ("CODEBOOK", codebook_id),
+            ("BITS", bits),
+            ("N_TILES", it),
+            ("K_TILES", ht),
+        ]
+        (gate_rot,) = _nax_grouped_single_mm_kernel()(
+            inputs=[xh_gate, sched, gate_trellis, vtab, dtab],
+            template=mm_tmpl,
+            grid=(gu_n_blocks * 128, max_tiles, 1),
             threadgroup=(128, 1, 1),
-            output_shapes=[(pairs, i_dim), (pairs, i_dim)],
-            output_dtypes=[mx.float32, mx.float32],
+            output_shapes=[(pairs, i_dim)],
+            output_dtypes=[mx.float32],
+        )
+        (up_rot,) = _nax_grouped_single_mm_kernel()(
+            inputs=[xh_up, sched, up_trellis, vtab, dtab],
+            template=mm_tmpl,
+            grid=(gu_n_blocks * 128, max_tiles, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(pairs, i_dim)],
+            output_dtypes=[mx.float32],
         )
 
         (h_rot,) = _moe_mid_act_had_kernel()(
@@ -2056,24 +2280,15 @@ def _compiled_moe_nax_grouped_fn(
             output_dtypes=[mx.float16],
         )
 
-        bm_dn, bn_dn, wm_dn, wn_dn = (32, 64, 2, 2) if pairs > 1024 else (16, 128, 1, 4)
-        max_tiles_dn = min(pairs, (pairs // bm_dn) + min(pairs, num_experts))
-        dn_n_blocks = (h_dim + bn_dn - 1) // bn_dn
         (y_rot_sorted,) = _nax_grouped_single_mm_kernel()(
-            inputs=[h_rot, offsets, down_trellis, vtab, dtab],
+            inputs=[h_rot, sched, down_trellis, vtab, dtab],
             template=[
                 ("CODEBOOK", codebook_id),
                 ("BITS", bits),
                 ("N_TILES", ht),
                 ("K_TILES", it),
-                ("M_PAIRS", pairs),
-                ("NUM_EXPERTS", num_experts),
-                ("BM", bm_dn),
-                ("BN", bn_dn),
-                ("WM", wm_dn),
-                ("WN", wn_dn),
             ],
-            grid=(dn_n_blocks * 128, max_tiles_dn, 1),
+            grid=(dn_n_blocks * 128, max_tiles, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[(pairs, h_dim)],
             output_dtypes=[mx.float32],
@@ -2100,35 +2315,7 @@ def _compiled_moe_nax_grouped_fn(
     return mx.compile(run)
 
 
-def _can_use_nax_grouped_moe(switch_glu, x: mx.array, indices: mx.array) -> bool:
-    if not _nax_tensor_ops_active() or switch_glu.training:
-        return False
-    if x.dtype not in (mx.bfloat16, mx.float16):
-        return False
-    act_id = getattr(switch_glu.activation, "metal_act", None)
-    if act_id not in (0, 1, 2):
-        return False
-    gp, up, dp = switch_glu.gate_proj, switch_glu.up_proj, switch_glu.down_proj
-    if any("bias" in p for p in (gp, up, dp)):
-        return False
-    bits = gp.bits
-    if bits not in (2, 3, 4) or up.bits != bits or dp.bits != bits:
-        return False
-    cb = gp.codebook
-    if up.codebook != cb or dp.codebook != cb:
-        return False
-    h_dim = x.shape[-1]
-    i_dim = gp.output_dims
-    tokens = x.size // h_dim
-    return (
-        tokens >= 2
-        and indices.shape[:-1] == x.shape[:-1]
-        and h_dim % HAD_BLOCK == 0
-        and i_dim % HAD_BLOCK == 0
-    )
-
-
-def _can_use_fused_moe(switch_glu, x: mx.array, indices: mx.array, max_tokens: int = 16) -> bool:
+def _moe_metal_eligible(switch_glu, x: mx.array, indices: mx.array) -> bool:
     if not _metal_gpu_active() or switch_glu.training:
         return False
     if x.dtype not in (mx.bfloat16, mx.float16):
@@ -2147,14 +2334,41 @@ def _can_use_fused_moe(switch_glu, x: mx.array, indices: mx.array, max_tokens: i
         return False
     h_dim = x.shape[-1]
     i_dim = gp.output_dims
-    tokens = x.size // h_dim
-    eff_max = 1 if _nax_tensor_ops_active() else max_tokens
     return (
-        1 <= tokens <= eff_max
-        and indices.shape[:-1] == x.shape[:-1]
+        indices.shape[:-1] == x.shape[:-1]
         and h_dim % HAD_BLOCK == 0
         and i_dim % HAD_BLOCK == 0
     )
+
+
+def _can_use_nax_grouped_moe(switch_glu, x: mx.array, indices: mx.array) -> bool:
+    if not _nax_tensor_ops_active() or not _moe_metal_eligible(switch_glu, x, indices):
+        return False
+    h_dim = x.shape[-1]
+    tokens = x.size // h_dim
+    pairs = indices.size
+    num_experts = switch_glu.gate_proj.num_experts
+    return tokens >= 2 and (tokens > 16 or pairs >= 2 * num_experts)
+
+
+def _can_use_grouped_gemv_moe(switch_glu, x: mx.array, indices: mx.array, max_tokens: int = 16) -> bool:
+    if not _moe_metal_eligible(switch_glu, x, indices):
+        return False
+    h_dim = x.shape[-1]
+    tokens = x.size // h_dim
+    pairs = indices.size
+    num_experts = switch_glu.gate_proj.num_experts
+    if _nax_tensor_ops_active():
+        return 2 <= tokens <= max_tokens and pairs < 2 * num_experts
+    return 2 <= tokens <= max_tokens
+
+
+def _can_use_fused_moe(switch_glu, x: mx.array, indices: mx.array) -> bool:
+    if not _moe_metal_eligible(switch_glu, x, indices):
+        return False
+    h_dim = x.shape[-1]
+    tokens = x.size // h_dim
+    return tokens == 1
 
 
 def exl3_switch_glu_forward(switch_glu, x: mx.array, indices: mx.array) -> mx.array:
@@ -2202,21 +2416,26 @@ def exl3_switch_glu_forward(switch_glu, x: mx.array, indices: mx.array) -> mx.ar
         )
         return out.reshape(*indices.shape, h_dim)
 
-    if _can_use_fused_moe(switch_glu, x, indices):
+    if _can_use_grouped_gemv_moe(switch_glu, x, indices):
         gp, up, dp = switch_glu.gate_proj, switch_glu.up_proj, switch_glu.down_proj
         act_mod = switch_glu.activation
         beta = float(getattr(act_mod, "beta", 1.0) or 1.0)
         lbeta_raw = getattr(act_mod, "linear_beta", None)
         lbeta = float(lbeta_raw) if lbeta_raw is not None else 0.0
-        cb = gp.codebook
-        cb_id = CODEBOOK_IDS[cb]
-        vtab = lut_e4m3_value_table_f16()
-        dtab = direct_table_f16(cb, gp.bits) if cb != LUT_E4M3 else vtab
+        dtab = direct_table_f16(gp.codebook, gp.bits)
         h_dim = x.shape[-1]
         i_dim = gp.output_dims
         top_k = indices.shape[-1]
-        fn = _compiled_moe_fused_fn(
-            cb_id, gp.bits, act_mod.metal_act, beta, lbeta, h_dim, i_dim, top_k, False
+        fn = _compiled_moe_grouped_gemv_fn(
+            gp.bits,
+            act_mod.metal_act,
+            beta,
+            lbeta,
+            gp.num_experts,
+            h_dim,
+            i_dim,
+            top_k,
+            False,
         )
         out = fn(
             x.reshape(-1, h_dim),
@@ -2231,7 +2450,36 @@ def exl3_switch_glu_forward(switch_glu, x: mx.array, indices: mx.array) -> mx.ar
             dp.trellis,
             dp.suh,
             dp.svh,
-            vtab,
+            dtab,
+        )
+        return out.reshape(*indices.shape, h_dim)
+
+    if _can_use_fused_moe(switch_glu, x, indices):
+        gp, up, dp = switch_glu.gate_proj, switch_glu.up_proj, switch_glu.down_proj
+        act_mod = switch_glu.activation
+        beta = float(getattr(act_mod, "beta", 1.0) or 1.0)
+        lbeta_raw = getattr(act_mod, "linear_beta", None)
+        lbeta = float(lbeta_raw) if lbeta_raw is not None else 0.0
+        dtab = direct_table_f16(gp.codebook, gp.bits)
+        h_dim = x.shape[-1]
+        i_dim = gp.output_dims
+        top_k = indices.shape[-1]
+        fn = _compiled_moe_fused_fn(
+            gp.bits, act_mod.metal_act, beta, lbeta, h_dim, i_dim, top_k, False
+        )
+        out = fn(
+            x.reshape(-1, h_dim),
+            indices.reshape(-1).astype(mx.uint32),
+            _dummy_f32(),
+            gp.trellis,
+            gp.suh,
+            gp.svh,
+            up.trellis,
+            up.suh,
+            up.svh,
+            dp.trellis,
+            dp.suh,
+            dp.svh,
             dtab,
         )
         return out.reshape(*indices.shape, h_dim)
@@ -2286,21 +2534,26 @@ def exl3_switch_glu_combine(
         )
         return out.reshape(*x.shape)
 
-    if _can_use_fused_moe(switch_glu, x, indices):
+    if _can_use_grouped_gemv_moe(switch_glu, x, indices):
         gp, up, dp = switch_glu.gate_proj, switch_glu.up_proj, switch_glu.down_proj
         act_mod = switch_glu.activation
         beta = float(getattr(act_mod, "beta", 1.0) or 1.0)
         lbeta_raw = getattr(act_mod, "linear_beta", None)
         lbeta = float(lbeta_raw) if lbeta_raw is not None else 0.0
-        cb = gp.codebook
-        cb_id = CODEBOOK_IDS[cb]
-        vtab = lut_e4m3_value_table_f16()
-        dtab = direct_table_f16(cb, gp.bits) if cb != LUT_E4M3 else vtab
+        dtab = direct_table_f16(gp.codebook, gp.bits)
         h_dim = x.shape[-1]
         i_dim = gp.output_dims
         top_k = indices.shape[-1]
-        fn = _compiled_moe_fused_fn(
-            cb_id, gp.bits, act_mod.metal_act, beta, lbeta, h_dim, i_dim, top_k, True
+        fn = _compiled_moe_grouped_gemv_fn(
+            gp.bits,
+            act_mod.metal_act,
+            beta,
+            lbeta,
+            gp.num_experts,
+            h_dim,
+            i_dim,
+            top_k,
+            True,
         )
         out = fn(
             x.reshape(-1, h_dim),
@@ -2315,7 +2568,36 @@ def exl3_switch_glu_combine(
             dp.trellis,
             dp.suh,
             dp.svh,
-            vtab,
+            dtab,
+        )
+        return out.reshape(*x.shape)
+
+    if _can_use_fused_moe(switch_glu, x, indices):
+        gp, up, dp = switch_glu.gate_proj, switch_glu.up_proj, switch_glu.down_proj
+        act_mod = switch_glu.activation
+        beta = float(getattr(act_mod, "beta", 1.0) or 1.0)
+        lbeta_raw = getattr(act_mod, "linear_beta", None)
+        lbeta = float(lbeta_raw) if lbeta_raw is not None else 0.0
+        dtab = direct_table_f16(gp.codebook, gp.bits)
+        h_dim = x.shape[-1]
+        i_dim = gp.output_dims
+        top_k = indices.shape[-1]
+        fn = _compiled_moe_fused_fn(
+            gp.bits, act_mod.metal_act, beta, lbeta, h_dim, i_dim, top_k, True
+        )
+        out = fn(
+            x.reshape(-1, h_dim),
+            indices.reshape(-1).astype(mx.uint32),
+            scores.reshape(-1),
+            gp.trellis,
+            gp.suh,
+            gp.svh,
+            up.trellis,
+            up.suh,
+            up.svh,
+            dp.trellis,
+            dp.suh,
+            dp.svh,
             dtab,
         )
         return out.reshape(*x.shape)

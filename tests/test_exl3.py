@@ -265,6 +265,31 @@ class TestEXL3(unittest.TestCase):
             self.assertLess(float(mx.max(mx.abs(ref_f16 - got128_f16)).item()), 1e-2)
             self.assertLess(float(mx.max(mx.abs(ref_f16[:, :24] - fb24_f16)).item()), 1e-2)
 
+            # Sparse-expert verify regime (pairs < 2 * num_experts, 2 <= T <= 16 -> BM=4 grouped dtab GEMV)
+            glu_sp = EXL3SwitchGLU(256, 256, 64, activation=act, bits=2, codebook=LUT_E4M3)
+            for proj in (glu_sp.gate_proj, glu_sp.up_proj, glu_sp.down_proj):
+                nt, kt = proj.output_dims // 16, proj.input_dims // 16
+                proj.trellis = mx.array(
+                    _pack_native_tiles_np(
+                        rng.integers(0, 4, size=(64 * nt * kt, 256), dtype=np.uint8), 2
+                    ).reshape(64, nt, kt, 32)
+                )
+                proj.suh = mx.array(rng.choice([-1.0, 1.0], size=(64, proj.input_dims)).astype(np.float16))
+                proj.svh = mx.array(
+                    rng.uniform(0.03, 0.09, size=(64, proj.output_dims)).astype(np.float16)
+                )
+            inds_sp8 = mx.array(rng.integers(0, 20, size=(1, 8, 8)), dtype=mx.uint32)
+            sc_sp8_f16 = mx.softmax(mx.random.normal((1, 8, 8)), axis=-1).astype(mx.float16)
+            ref_sp8 = _pure_ref_combine(glu_sp, x_pf_f16[:, :8], inds_sp8, sc_sp8_f16)
+            got_sp8 = glu_sp.combine(x_pf_f16[:, :8], inds_sp8, sc_sp8_f16)
+            fw_sp8 = glu_sp(x_pf_f16[:, :8], inds_sp8)
+            mx.eval(ref_sp8, got_sp8, fw_sp8)
+            self.assertLess(float(mx.max(mx.abs(ref_sp8 - got_sp8)).item()), 1e-2)
+            self.assertLess(
+                float(mx.max(mx.abs(ref_sp8 - (fw_sp8 * sc_sp8_f16[..., None]).sum(axis=-2))).item()),
+                1e-2,
+            )
+
             x_pf = x_pf_f16.astype(mx.bfloat16)
             sc_pf = sc_pf_f16.astype(mx.bfloat16)
             ref_comb = _pure_ref_combine(glu, x_pf, inds_pf, sc_pf)
