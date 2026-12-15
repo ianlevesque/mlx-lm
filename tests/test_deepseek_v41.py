@@ -276,6 +276,7 @@ class TestDeepSeekV41Components(unittest.TestCase):
                 engram_vocab_size=17,
                 engram_compressed_vocab_size=compressed_vocab,
                 num_nextn_predict_layers=1,
+                dspark_noise_token_id=63,
                 dspark_target_layer_ids=(0, 1),
                 dspark_n_routed_experts=4,
                 dspark_num_experts_per_tok=2,
@@ -319,6 +320,7 @@ class TestDeepSeekV41Components(unittest.TestCase):
                     "engram_vocab_size": args.engram_vocab_size,
                     "engram_compressed_vocab_size": args.engram_compressed_vocab_size,
                     "num_nextn_predict_layers": args.num_nextn_predict_layers,
+                    "dspark_noise_token_id": args.dspark_noise_token_id,
                     "dspark_target_layer_ids": list(args.dspark_target_layer_ids),
                     "dspark_n_routed_experts": args.dspark_n_routed_experts,
                     "dspark_num_experts_per_tok": args.dspark_num_experts_per_tok,
@@ -452,11 +454,18 @@ class TestDeepSeekV41Components(unittest.TestCase):
             self.assertEqual(logits.shape, (1, 5, 64))
             self.assertEqual(len(model.model._last_dspark_aux), 2)
             main_x = model.mtp.combine_hidden_states(model.model._last_dspark_aux)
-            mtp_hidden = model.mtp(main_x, input_ids=tokens)
-            markov_emb = model.mtp.markov_head.embed_tokens(tokens)
-            conf = model.mtp.confidence_head(mtp_hidden, markov_emb)
-            mx.eval(mtp_hidden, conf)
-            self.assertEqual(conf.shape, (1, 5))
+            mtp_cache = model.mtp.make_cache()
+            draft_ids, draft_logits, conf = model.mtp.draft_block(
+                model,
+                mx.array([23], dtype=mx.int32),
+                mtp_cache,
+                main_x=main_x,
+            )
+            mx.eval(draft_ids, draft_logits, conf)
+            self.assertEqual(mtp_cache[0].offset, 5)
+            self.assertEqual(draft_ids.shape, (1, args.dspark_block_size))
+            self.assertEqual(draft_logits.shape, (1, args.dspark_block_size, 64))
+            self.assertEqual(conf.shape, (1, args.dspark_block_size))
 
 
 if __name__ == "__main__":

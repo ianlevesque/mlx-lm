@@ -213,6 +213,81 @@ class DSparkMTP(nn.Module):
     def make_cache(self) -> list[LayerCache]:
         return [LayerCache(self.args.sliding_window) for _ in self.layers]
 
+    def ingest_kv(
+        self,
+        main_x: mx.array,
+        cache: list[LayerCache],
+    ) -> None:
+        """Append projected target hidden states into every MTP layer's window cache."""
+        if main_x.shape[1] == 0:
+            return
+        start_pos = cache[0].offset
+        for layer, layer_cache in zip(self.layers, cache, strict=True):
+            layer.self_attn.ingest_window_kv(
+                main_x, start_pos=start_pos, cache=layer_cache
+            )
+
+    def draft_block(
+        self,
+        target_model: "Model",
+        anchor_ids: mx.array,
+        cache: list[LayerCache],
+        *,
+        main_x: Optional[mx.array] = None,
+        num_draft_tokens: Optional[int] = None,
+    ) -> tuple[mx.array, mx.array, mx.array]:
+        """Run one parallel DSpark block forward and Markov chain readout.
+
+        Returns ``(draft_token_ids [B, K], logits [B, K, V], confidence_logits [B, K])``.
+        """
+        if main_x is not None:
+            self.ingest_kv(main_x, cache)
+        start_pos = cache[0].offset
+        block_size = int(self.args.dspark_block_size)
+        n_draft = (
+            block_size
+            if num_draft_tokens is None
+            else min(int(num_draft_tokens), block_size)
+        )
+        batch = int(anchor_ids.shape[0])
+        draft_ids = mx.full(
+            (batch, block_size), self.args.dspark_noise_token_id, dtype=mx.int32
+        )
+        draft_ids[:, 0] = anchor_ids.astype(mx.int32)
+        emb = target_model.model.embed_tokens(draft_ids)
+        streams = mx.broadcast_to(
+            emb[:, :, None, :],
+            (batch, block_size, self.args.hc_mult, self.args.hidden_size),
+        )
+        pre_mix = mx.zeros((batch, block_size, self.args.hc_mult), dtype=mx.float32)
+        pre_mix[..., 0] = 1.0
+        for layer, layer_cache in zip(self.layers, cache, strict=True):
+            streams, pre_mix = layer.draft_block(
+                streams, pre_mix, start_pos=start_pos, cache=layer_cache
+            )
+        hidden = self.norm(collapse(streams, pre_mix))[:, :n_draft, :]
+        base_logits = target_model.lm_head(hidden).astype(mx.float32)
+        prev = anchor_ids.astype(mx.int32)
+        out_toks: list[mx.array] = []
+        logits_steps: list[mx.array] = []
+        markov_embeds: list[mx.array] = []
+        for i in range(n_draft):
+            m_emb = self.markov_head.embed_tokens(prev)
+            markov_embeds.append(m_emb[:, None, :])
+            step_logits = base_logits[:, i, :] + self.markov_head.bias(m_emb).astype(
+                mx.float32
+            )
+            logits_steps.append(step_logits[:, None, :])
+            prev = mx.argmax(step_logits, axis=-1).astype(mx.int32)
+            out_toks.append(prev[:, None])
+        markov_stack = mx.concatenate(markov_embeds, axis=1)
+        conf_logits = self.confidence_head(hidden, markov_stack)
+        return (
+            mx.concatenate(out_toks, axis=1),
+            mx.concatenate(logits_steps, axis=1),
+            conf_logits,
+        )
+
     def __call__(
         self,
         main_x: mx.array,
@@ -335,11 +410,8 @@ class TextModel(PipelineMixin, nn.Module):
                 shared=shared,
                 input_ids=inputs,
                 token_map=self._engram_token_map,
+                aux_out=captured_aux if layer.layer_idx in target_aux else None,
             )
-            if layer.layer_idx in target_aux:
-                captured_aux.append(
-                    streams.astype(mx.float32).mean(axis=2).astype(streams.dtype)
-                )
         self._last_dspark_aux = captured_aux
 
         if rank > 0:

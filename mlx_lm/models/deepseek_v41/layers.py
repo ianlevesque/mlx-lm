@@ -449,6 +449,65 @@ class Attention(nn.Module):
             out = mx.distributed.all_sum(out, group=self.sharding_group)
         return out
 
+    def ingest_window_kv(
+        self,
+        x: mx.array,
+        *,
+        start_pos: int,
+        cache: LayerCache,
+    ) -> mx.array:
+        """Project target hidden states into this layer's sliding-window KV cache."""
+        kv = self.kv_norm(self.kv_proj(x))
+        kv = _apply_rope(kv, self.rope, rope_dim=self.rope_dim, offset=start_pos)
+        kv = _fake_quant_fp8(kv, 32)
+        return cache.update_window(kv)
+
+    def block_draft_attention(
+        self,
+        x: mx.array,
+        *,
+        start_pos: int,
+        cache: LayerCache,
+    ) -> mx.array:
+        """Bidirectional attention over historical sliding-window KV plus ephemeral block KV."""
+        batch, length, _ = x.shape
+        q_residual = self.q_a_norm(self.q_a_proj(x))
+        q = self.q_b_proj(q_residual).reshape(
+            batch, length, self.num_heads, self.head_dim
+        )
+        q = _apply_rope(q, self.rope, rope_dim=self.rope_dim, offset=start_pos)
+
+        block_kv = self.kv_norm(self.kv_proj(x))
+        block_kv = _apply_rope(
+            block_kv, self.rope, rope_dim=self.rope_dim, offset=start_pos
+        )
+        block_kv = _fake_quant_fp8(block_kv, 32)
+
+        keys = (
+            block_kv
+            if cache.window is None
+            else mx.concatenate([cache.window, block_kv], axis=1)
+        )
+        keys_f = keys[:, None, :, :].astype(mx.float32)
+        output = mx.fast.scaled_dot_product_attention(
+            q.transpose(0, 2, 1, 3).astype(mx.float32),
+            keys_f,
+            keys_f,
+            scale=self.head_dim**-0.5,
+            mask=None,
+            sinks=self.sinks.astype(mx.float32),
+        )
+        output = output.transpose(0, 2, 1, 3).astype(x.dtype)
+        output = _apply_rope(
+            output, self.rope, rope_dim=self.rope_dim, offset=start_pos, inverse=True
+        )
+        output = output.reshape(batch * length, self.o_groups, 1, -1)
+        output = self.o_a_proj(output, self._group_ids)
+        out = self.o_b_proj(output.reshape(batch, length, -1))
+        if self.sharding_group is not None and self.sharding_group.size() > 1:
+            out = mx.distributed.all_sum(out, group=self.sharding_group)
+        return out
+
     def _compress(
         self,
         x: mx.array,
@@ -673,6 +732,7 @@ class DecoderLayer(nn.Module):
         shared: dict[str, Optional[mx.array]],
         input_ids: Optional[mx.array] = None,
         token_map: Optional[mx.array] = None,
+        aux_out: Optional[list[mx.array]] = None,
     ) -> tuple[mx.array, mx.array]:
         if (
             self.engram is not None
@@ -680,6 +740,10 @@ class DecoderLayer(nn.Module):
             and token_map is not None
         ):
             streams = self.engram(streams, input_ids, cache, token_map=token_map)
+        if aux_out is not None:
+            aux_out.append(
+                streams.astype(mx.float32).mean(axis=2).astype(streams.dtype)
+            )
         attn_pre, attn_post, attn_comb = self.attn_hc(streams)
         h = self.input_layernorm(collapse(streams, pre_mix))
         h = self.self_attn(
@@ -691,6 +755,30 @@ class DecoderLayer(nn.Module):
         h = self.mlp(
             self.post_attention_layernorm(collapse(streams, attn_pre)),
             input_ids=input_ids,
+        )
+        streams = _expand(h, streams, ffn_post, ffn_comb)
+        return streams, ffn_pre
+
+    def draft_block(
+        self,
+        streams: mx.array,
+        pre_mix: mx.array,
+        *,
+        start_pos: int,
+        cache: LayerCache,
+    ) -> tuple[mx.array, mx.array]:
+        """Run one DSpark MTP block step (bidirectional window+block attention + MoE)."""
+        attn_pre, attn_post, attn_comb = self.attn_hc(streams)
+        h = self.input_layernorm(collapse(streams, pre_mix))
+        h = self.self_attn.block_draft_attention(
+            h, start_pos=start_pos, cache=cache
+        )
+        streams = _expand(h, streams, attn_post, attn_comb)
+
+        ffn_pre, ffn_post, ffn_comb = self.ffn_hc(streams)
+        h = self.mlp(
+            self.post_attention_layernorm(collapse(streams, attn_pre)),
+            input_ids=None,
         )
         streams = _expand(h, streams, ffn_post, ffn_comb)
         return streams, ffn_pre
