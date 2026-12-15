@@ -3,10 +3,23 @@
 from typing import Callable, Optional
 
 import mlx.core as mx
+import numpy as np
 
 __all__ = [
+    "ENGRAM_HEADS",
+    "IMAGE_SENTINEL",
+    "PAD_TOKEN",
+    "engram_gate",
+    "engram_hash",
+    "engram_lookup_dequant",
     "sinkhorn",
 ]
+
+ENGRAM_HEADS = 24
+ENGRAM_LAGS = 4
+ENGRAM_HISTORY = 3
+IMAGE_SENTINEL = 129264
+PAD_TOKEN = 2
 
 
 def _make_sinkhorn_kernel() -> Optional[Callable]:
@@ -49,7 +62,225 @@ def _make_sinkhorn_kernel() -> Optional[Callable]:
     )
 
 
+def _make_engram_hash_kernel() -> Optional[Callable]:
+    if not mx.metal.is_available():
+        return None
+    source = """
+        uint tid = thread_position_in_grid.x;
+        uint col = thread_position_in_grid.y;
+        if (tid >= uint(ids_shape[0]) || col >= uint(LOCAL_COLS)) {
+            return;
+        }
+        int seqs = int(starts_shape[0]) - 1;
+        int live = starts[seqs];
+        int t = int(tid);
+        if (t >= live) {
+            out[tid * uint(LOCAL_COLS) + col] = -1;
+            return;
+        }
+        int req = 0;
+        for (int r = 0; r < seqs - 1; r++) {
+            if (starts[r + 1] <= t) {
+                req = r + 1;
+            }
+        }
+        int start = starts[req];
+        int64_t pad = token_map[PAD_TOK];
+        int order = col_ids[col] / 8 + 2;
+        bool blocked = false;
+        int64_t mixed = 0;
+        int vocab = int(token_map_shape[0]);
+        for (int lag = 0; lag < 4; lag++) {
+            int64_t src = -1;
+            int rel = t - start - lag;
+            if (rel >= 0) {
+                int64_t raw = int64_t(ids[t - lag]);
+                if (raw >= 0 && raw < int64_t(vocab) && raw != int64_t(SENTINEL)) {
+                    src = token_map[raw];
+                }
+            } else if (rel >= -3) {
+                int64_t raw = int64_t(history[req * 3 + (3 + rel)]);
+                if (raw >= 0 && raw < int64_t(vocab) && raw != int64_t(SENTINEL)) {
+                    src = token_map[raw];
+                }
+            }
+            blocked = blocked || (src == -1);
+            if (lag < order) {
+                int64_t val = blocked ? pad : src;
+                uint64_t prod_u = uint64_t(val) * uint64_t(multipliers[lag]);
+                mixed ^= as_type<int64_t>(prod_u);
+            }
+        }
+        int64_t p = primes[col];
+        int64_t rem = mixed % p;
+        if (rem < 0) {
+            rem += p;
+        }
+        int64_t row = rem + offsets[col];
+        out[tid * uint(LOCAL_COLS) + col] = int(row);
+    """
+    return mx.fast.metal_kernel(
+        name="deepseek_v41_engram_hash",
+        input_names=[
+            "ids",
+            "starts",
+            "history",
+            "token_map",
+            "multipliers",
+            "primes",
+            "offsets",
+            "col_ids",
+        ],
+        output_names=["out"],
+        source=source,
+    )
+
+
+_E4M3_HEADER = """
+inline float dsv41_decode_fp8_ue8m0(uint8_t bits, uint8_t scale_bits) {
+    uint16_t v = bits & 127;
+    uint16_t sign_bit = uint16_t((bits >> 7) & 1) << 15;
+    uint16_t u = (v << 7) | (((v + 1) >> 7) << 14) | sign_bit;
+    float f = float(as_type<half>(u)) * 256.0f;
+    uint32_t s_out = (scale_bits == 0)
+        ? 0x00400000u
+        : (scale_bits == 0xFFu ? 0x7FC00000u : (uint32_t(scale_bits) << 23));
+    return f * as_type<float>(s_out);
+}
+"""
+
+
+def _make_engram_lookup_kernel() -> Optional[Callable]:
+    if not mx.metal.is_available():
+        return None
+    # One thread decodes 4 consecutive elements (32 bits -> 4 x bf16 = 64 bits).
+    # Each row has 256 elements = 64 threads; LOCAL_COLS * 64 threads per token.
+    source = """
+        uint elem4 = thread_position_in_grid.x;
+        uint t = thread_position_in_grid.y;
+        uint col = elem4 / 64;
+        uint c4 = elem4 % 64;
+        if (t >= uint(row_ids_shape[0]) || col >= uint(LOCAL_COLS)) {
+            return;
+        }
+        int row = row_ids[t * uint(LOCAL_COLS) + col];
+        uint out_base = t * uint(LOCAL_COLS * 256) + col * 256 + c4 * 4;
+        if (row < 0) {
+            for (uint i = 0; i < 4; i++) {
+                out[out_base + i] = bfloat16_t(0.0f);
+            }
+            return;
+        }
+        uint8_t sb = embed_scale[size_t(row) * 8 + (c4 >> 3)];
+        size_t w_base = size_t(row) * 256 + c4 * 4;
+        for (uint i = 0; i < 4; i++) {
+            uint8_t wb = embed_weight[w_base + i];
+            out[out_base + i] = bfloat16_t(dsv41_decode_fp8_ue8m0(wb, sb));
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="deepseek_v41_engram_lookup_fp8",
+        input_names=["embed_weight", "embed_scale", "row_ids"],
+        output_names=["out"],
+        header=_E4M3_HEADER,
+        source=source,
+    )
+
+
+def _make_engram_gate_kernel() -> Optional[Callable]:
+    if not mx.metal.is_available():
+        return None
+    # Grid: (256 * HC_MULT, T, 1), threadgroup: (256, 1, 1) -> 1 TG per (t, h).
+    # Each thread handles HIDDEN / 256 = 20 elements (5120 / 256 = 20).
+    source = """
+        uint lx = thread_position_in_threadgroup.x;
+        uint h = threadgroup_position_in_grid.x;
+        uint t = threadgroup_position_in_grid.y;
+        if (t >= uint(x_shape[0]) || h >= uint(HC_MULT)) {
+            return;
+        }
+        uint x_base = t * uint(HC_MULT * HIDDEN) + h * uint(HIDDEN);
+        uint k_base = t * uint((HC_MULT + 1) * HIDDEN) + h * uint(HIDDEN);
+        uint v_base = t * uint((HC_MULT + 1) * HIDDEN) + uint(HC_MULT * HIDDEN);
+        uint w_base = h * uint(HIDDEN);
+
+        if (int64_t(ids[t]) == int64_t(SENTINEL)) {
+            for (uint idx = lx; idx < uint(HIDDEN); idx += 256) {
+                out[x_base + idx] = x[x_base + idx];
+            }
+            return;
+        }
+
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        float acc2 = 0.0f;
+        for (uint idx = lx; idx < uint(HIDDEN); idx += 256) {
+            float xv = float(x[x_base + idx]);
+            float kv_val = float(kv[k_base + idx]);
+            float wv = norm_w[w_base + idx];
+            acc0 += xv * xv;
+            acc1 += kv_val * kv_val;
+            acc2 += xv * wv * kv_val;
+        }
+
+        acc0 = simd_sum(acc0);
+        acc1 = simd_sum(acc1);
+        acc2 = simd_sum(acc2);
+
+        threadgroup float sh0[8];
+        threadgroup float sh1[8];
+        threadgroup float sh2[8];
+        threadgroup float tg_gate;
+
+        uint simd_id = lx >> 5;
+        uint lane_id = lx & 31;
+        if (lane_id == 0) {
+            sh0[simd_id] = acc0;
+            sh1[simd_id] = acc1;
+            sh2[simd_id] = acc2;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (lx == 0) {
+            float s0 = 0.0f;
+            float s1 = 0.0f;
+            float s2 = 0.0f;
+            for (uint s = 0; s < 8; s++) {
+                s0 += sh0[s];
+                s1 += sh1[s];
+                s2 += sh2[s];
+            }
+            float hidden_f = float(HIDDEN);
+            float dot = s2
+                * metal::rsqrt(s0 / hidden_f + EPS)
+                * metal::rsqrt(s1 / hidden_f + EPS)
+                * metal::rsqrt(hidden_f);
+            float mag = metal::abs(dot);
+            float floored = mag < 1e-6f ? 1e-6f : mag;
+            float sq = metal::sqrt(floored);
+            float signed_sq = dot < 0.0f ? -sq : sq;
+            tg_gate = 1.0f / (1.0f + metal::exp(-signed_sq));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float g = tg_gate;
+        for (uint idx = lx; idx < uint(HIDDEN); idx += 256) {
+            float res = float(x[x_base + idx]) + g * float(kv[v_base + idx]);
+            out[x_base + idx] = bfloat16_t(res);
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="deepseek_v41_engram_gate",
+        input_names=["x", "kv", "norm_w", "ids"],
+        output_names=["out"],
+        source=source,
+    )
+
+
 _sinkhorn_kernel = _make_sinkhorn_kernel()
+_engram_hash_kernel = _make_engram_hash_kernel()
+_engram_lookup_kernel = _make_engram_lookup_kernel()
+_engram_gate_kernel = _make_engram_gate_kernel()
 
 
 def sinkhorn(comb: mx.array, *, iters: int, eps: mx.array) -> mx.array:
@@ -76,3 +307,164 @@ def sinkhorn(comb: mx.array, *, iters: int, eps: mx.array) -> mx.array:
         output_dtypes=[mx.float32],
     )
     return out.reshape(comb.shape)
+
+
+def engram_hash(
+    ids: mx.array,
+    starts: mx.array,
+    history: mx.array,
+    token_map: mx.array,
+    multipliers: mx.array,
+    primes: mx.array,
+    offsets: mx.array,
+    col_ids: mx.array,
+) -> mx.array:
+    """Compute compacted local Engram row IDs ``[T, local_cols]`` (int32)."""
+    t = ids.shape[0]
+    local_cols = col_ids.shape[0]
+    if t == 0:
+        return mx.zeros((0, local_cols), dtype=mx.int32)
+    if _engram_hash_kernel is not None and mx.default_device() == mx.gpu:
+        (out,) = _engram_hash_kernel(
+            inputs=[
+                ids.astype(mx.int32),
+                starts.astype(mx.int32),
+                history.astype(mx.int32),
+                token_map.astype(mx.int64),
+                multipliers.astype(mx.int64),
+                primes.astype(mx.int64),
+                offsets.astype(mx.int64),
+                col_ids.astype(mx.int32),
+            ],
+            template=[
+                ("LOCAL_COLS", local_cols),
+                ("PAD_TOK", PAD_TOKEN),
+                ("SENTINEL", IMAGE_SENTINEL),
+            ],
+            grid=(t, local_cols, 1),
+            threadgroup=(min(t, 64), min(local_cols, 4), 1),
+            output_shapes=[(t, local_cols)],
+            output_dtypes=[mx.int32],
+        )
+        return out
+
+    # Exact CPU / reference fallback
+    ids_np = np.asarray(ids, dtype=np.int64)
+    starts_np = np.asarray(starts, dtype=np.int64)
+    hist_np = np.asarray(history, dtype=np.int64)
+    tmap_np = np.asarray(token_map, dtype=np.int64)
+    mult_np = np.asarray(multipliers, dtype=np.int64)
+    primes_np = np.asarray(primes, dtype=np.int64)
+    offsets_np = np.asarray(offsets, dtype=np.int64)
+    cids_np = np.asarray(col_ids, dtype=np.int64)
+    vocab = len(tmap_np)
+    pad = int(tmap_np[PAD_TOKEN])
+    live = int(starts_np[-1])
+    out_np = np.full((t, local_cols), -1, dtype=np.int32)
+    for row_t in range(min(t, live)):
+        req = int(np.searchsorted(starts_np[1:], row_t, side="right"))
+        start = int(starts_np[req])
+        for ci, global_col in enumerate(cids_np):
+            order = int(global_col) // 8 + 2
+            blocked = False
+            mixed_u64 = 0
+            for lag in range(4):
+                src = -1
+                rel = row_t - start - lag
+                if rel >= 0:
+                    raw = int(ids_np[row_t - lag])
+                    if 0 <= raw < vocab and raw != IMAGE_SENTINEL:
+                        src = int(tmap_np[raw])
+                elif rel >= -3:
+                    raw = int(hist_np[req, 3 + rel])
+                    if 0 <= raw < vocab and raw != IMAGE_SENTINEL:
+                        src = int(tmap_np[raw])
+                blocked = blocked or (src == -1)
+                if lag < order:
+                    val = pad if blocked else src
+                    mixed_u64 ^= (val * int(mult_np[lag])) & 0xFFFFFFFFFFFFFFFF
+            mixed = mixed_u64 - (1 << 64) if mixed_u64 >= (1 << 63) else mixed_u64
+            out_np[row_t, ci] = int((mixed % int(primes_np[ci])) + int(offsets_np[ci]))
+    return mx.array(out_np, dtype=mx.int32)
+
+
+def engram_lookup_dequant(
+    embed_weight: mx.array,
+    embed_scale: mx.array,
+    row_ids: mx.array,
+) -> mx.array:
+    """Gather ``row_ids`` [T, local_cols] from resident FP8+UE8M0 tables -> [T, local_cols*256] BF16."""
+    t, local_cols = row_ids.shape
+    if t == 0:
+        return mx.zeros((0, local_cols * 256), dtype=mx.bfloat16)
+    if _engram_lookup_kernel is not None and mx.default_device() == mx.gpu:
+        (out,) = _engram_lookup_kernel(
+            inputs=[embed_weight, embed_scale, row_ids],
+            template=[("LOCAL_COLS", local_cols)],
+            grid=(local_cols * 64, t, 1),
+            threadgroup=(64, 1, 1),
+            output_shapes=[(t, local_cols * 256)],
+            output_dtypes=[mx.bfloat16],
+        )
+        return out
+
+    safe = mx.maximum(row_ids, 0)
+    w = mx.take(embed_weight, safe, axis=0).view(mx.uint32)
+    s = mx.take(embed_scale, safe, axis=0)
+    deq = mx.dequantize(w, s, group_size=32, bits=8, mode="mxfp8", dtype=mx.bfloat16)
+    mask = (row_ids >= 0)[..., None]
+    deq = mx.where(mask, deq, mx.zeros((1,), dtype=mx.bfloat16))
+    return deq.reshape(t, local_cols * 256)
+
+
+def engram_gate(
+    x: mx.array,
+    kv: mx.array,
+    norm_weights: mx.array,
+    ids: mx.array,
+    *,
+    eps: float = 1e-20,
+) -> mx.array:
+    """Apply DeepSeek-V4.1 rmsnorm-dot Engram gating on ``[T, hc_mult, H]`` BF16."""
+    t, hc_mult, hidden = x.shape
+    if t == 0:
+        return x
+    if (
+        _engram_gate_kernel is not None
+        and mx.default_device() == mx.gpu
+        and hidden == 5120
+    ):
+        (out,) = _engram_gate_kernel(
+            inputs=[
+                x.astype(mx.bfloat16),
+                kv.astype(mx.bfloat16).reshape(t, hc_mult + 1, hidden),
+                norm_weights.astype(mx.float32).reshape(hc_mult, hidden),
+                ids.astype(mx.int32),
+            ],
+            template=[
+                ("HC_MULT", hc_mult),
+                ("HIDDEN", hidden),
+                ("SENTINEL", IMAGE_SENTINEL),
+                ("EPS", float(eps)),
+            ],
+            grid=(hc_mult * 256, t, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(t, hc_mult, hidden)],
+            output_dtypes=[mx.bfloat16],
+        )
+        return out
+
+    xf = x.astype(mx.float32)
+    kv_f = kv.reshape(t, hc_mult + 1, hidden).astype(mx.float32)
+    ks = kv_f[:, :hc_mult, :]
+    vs = kv_f[:, hc_mult : hc_mult + 1, :]
+    nw = norm_weights.reshape(1, hc_mult, hidden).astype(mx.float32)
+    rx = mx.rsqrt(mx.mean(xf * xf, axis=-1, keepdims=True) + eps)
+    rk = mx.rsqrt(mx.mean(ks * ks, axis=-1, keepdims=True) + eps)
+    dot = mx.sum(xf * nw * ks, axis=-1, keepdims=True) * rx * rk * (hidden**-0.5)
+    floored = mx.maximum(mx.abs(dot), 1e-6)
+    signed_sq = mx.where(dot < 0.0, -mx.sqrt(floored), mx.sqrt(floored))
+    gate = mx.sigmoid(signed_sq)
+    out = (xf + gate * vs).astype(x.dtype)
+    sentinel_mask = (ids.astype(mx.int64) == IMAGE_SENTINEL)[:, None, None]
+    return mx.where(sentinel_mask, x, out)

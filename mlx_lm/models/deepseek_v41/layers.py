@@ -1,16 +1,15 @@
 # Copyright © 2026 Apple Inc.
 
-from typing import Optional
+from typing import Any, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx.nn.layers.distributed import sum_gradients
 
 from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU, SwitchLinear
 from mlx_lm.layers.rope import YarnRoPE
 from mlx_lm.models.deepseek_v41.config import ModelArgs
-from mlx_lm.models.deepseek_v41.kernels import sinkhorn
+from mlx_lm.models.deepseek_v41.kernels import IMAGE_SENTINEL, sinkhorn
 
 __all__ = [
     "Attention",
@@ -73,6 +72,7 @@ class LayerCache:
         self.index_k = None
         self.pending_kv = None
         self.pending_gate = None
+        self.engram_history: Optional[mx.array] = None
 
     def update_window(self, kv: mx.array) -> mx.array:
         """Return the window with kv appended, and keep its last rows."""
@@ -89,6 +89,7 @@ class LayerCache:
             self.index_k,
             self.pending_kv,
             self.pending_gate,
+            self.engram_history,
             mx.array(self.offset),
         )
 
@@ -107,6 +108,7 @@ class LayerCache:
             self.index_k,
             self.pending_kv,
             self.pending_gate,
+            self.engram_history,
         )
         return sum(a.nbytes for a in arrays if a is not None)
 
@@ -329,16 +331,23 @@ def _sparse_attention(
 
 
 class Attention(nn.Module):
-    def __init__(self, args: ModelArgs, layer_id: int):
+    def __init__(self, args: ModelArgs, layer_id: int, *, is_mtp: bool = False):
         super().__init__()
         self.num_heads = args.num_attention_heads
         self.head_dim = args.head_dim
         self.rope_dim = args.qk_rope_head_dim
         self.o_groups = args.o_groups
         ratios = args.compress_ratios
-        self.ratio = int(ratios[layer_id]) if layer_id < len(ratios) else 0
-        self.is_kv_source = layer_id in args.kv_source_layer_ids
-        self.is_index_source = layer_id in args.index_source_layer_ids
+        self.ratio = (
+            0
+            if is_mtp
+            else (int(ratios[layer_id]) if layer_id < len(ratios) else 0)
+        )
+        self.is_kv_source = (not is_mtp) and (layer_id in args.kv_source_layer_ids)
+        self.is_index_source = (not is_mtp) and (
+            layer_id in args.index_source_layer_ids
+        )
+        self.sharding_group: Optional[mx.distributed.Group] = None
         self.q_a_proj = nn.Linear(args.hidden_size, args.q_lora_rank, bias=False)
         self.q_a_norm = nn.RMSNorm(args.q_lora_rank, eps=args.rms_norm_eps)
         self.q_b_proj = nn.Linear(
@@ -435,7 +444,10 @@ class Attention(nn.Module):
         )
         output = output.reshape(batch * length, self.o_groups, 1, -1)
         output = self.o_a_proj(output, self._group_ids)
-        return self.o_b_proj(output.reshape(batch, length, -1))
+        out = self.o_b_proj(output.reshape(batch, length, -1))
+        if self.sharding_group is not None and self.sharding_group.size() > 1:
+            out = mx.distributed.all_sum(out, group=self.sharding_group)
+        return out
 
     def _compress(
         self,
@@ -474,21 +486,30 @@ class Attention(nn.Module):
 
 
 class Router(nn.Module):
-    def __init__(self, args: ModelArgs):
+    def __init__(
+        self,
+        args: ModelArgs,
+        *,
+        n_routed_experts: Optional[int] = None,
+        top_k: Optional[int] = None,
+    ):
         super().__init__()
-        self.weight = mx.zeros(
-            (args.n_routed_experts, args.hidden_size), dtype=mx.float32
+        num_experts = n_routed_experts or args.n_routed_experts
+        self.weight = mx.zeros((num_experts, args.hidden_size), dtype=mx.float32)
+        self.e_score_correction_bias = mx.zeros((num_experts,), dtype=mx.float32)
+        self.bias_vl: Optional[mx.array] = (
+            mx.zeros((num_experts,), dtype=mx.float32) if args.has_vision else None
         )
-        self.e_score_correction_bias = mx.zeros(
-            (args.n_routed_experts,), dtype=mx.float32
-        )
-        self.top_k = args.num_experts_per_tok
+        self.image_token_id = args.image_token_id
+        self.top_k = top_k or args.num_experts_per_tok
         self.score_func = args.scoring_func
         self.gate_temp = args.gate_temp
         self.norm_topk_prob = args.norm_topk_prob
         self.route_scale = args.routed_scaling_factor
 
-    def __call__(self, x: mx.array) -> tuple[mx.array, mx.array]:
+    def __call__(
+        self, x: mx.array, input_ids: Optional[mx.array] = None
+    ) -> tuple[mx.array, mx.array]:
         logits = x.astype(mx.float32) @ self.weight.astype(mx.float32).T
         logits = logits / self.gate_temp
         if self.score_func == "sigmoid":
@@ -497,7 +518,19 @@ class Router(nn.Module):
             scores = mx.softmax(logits, axis=-1)
         else:
             scores = mx.sqrt(nn.softplus(logits))
-        biased = scores + self.e_score_correction_bias
+        if self.bias_vl is not None and input_ids is not None:
+            flat_ids = input_ids.reshape(-1)
+            is_img = (flat_ids >= self.image_token_id) & (
+                flat_ids < self.image_token_id + 5
+            )
+            bias = mx.where(
+                is_img[:, None],
+                self.bias_vl[None, :],
+                self.e_score_correction_bias[None, :],
+            )
+            biased = scores + bias
+        else:
+            biased = scores + self.e_score_correction_bias
         chosen = mx.argpartition(-biased, self.top_k - 1, axis=-1)[..., : self.top_k]
         weights = mx.take_along_axis(scores, chosen, axis=-1)
         if self.norm_topk_prob and self.top_k > 1:
@@ -506,12 +539,12 @@ class Router(nn.Module):
 
 
 class Experts(nn.Module):
-    def __init__(self, args: ModelArgs):
+    def __init__(self, args: ModelArgs, *, n_routed_experts: Optional[int] = None):
         super().__init__()
         self.switch_mlp = SwitchGLU(
             args.hidden_size,
             args.moe_intermediate_size,
-            args.n_routed_experts,
+            n_routed_experts or args.n_routed_experts,
             activation=DeepseekV41SwiGLU(args.swiglu_limit),
         )
 
@@ -543,23 +576,25 @@ class SharedMLP(nn.Module):
 
 
 class MoE(nn.Module):
-    def __init__(self, args: ModelArgs):
+    def __init__(self, args: ModelArgs, *, is_mtp: bool = False):
         super().__init__()
-        self.gate = Router(args)
-        self.experts = Experts(args)
+        n_experts = args.dspark_n_routed_experts if is_mtp else args.n_routed_experts
+        top_k = args.dspark_num_experts_per_tok if is_mtp else args.num_experts_per_tok
+        self.gate = Router(args, n_routed_experts=n_experts, top_k=top_k)
+        self.experts = Experts(args, n_routed_experts=n_experts)
         self.shared_experts = SharedMLP(args)
         self.dim = args.hidden_size
-        self.sharding_group = None
+        self.sharding_group: Optional[mx.distributed.Group] = None
 
-    def __call__(self, x: mx.array) -> mx.array:
-        if self.sharding_group is not None:
-            x = sum_gradients(self.sharding_group)(x)
+    def __call__(
+        self, x: mx.array, input_ids: Optional[mx.array] = None
+    ) -> mx.array:
         shape = x.shape
         flat = x.reshape(-1, self.dim)
-        indices, weights = self.gate(flat)
+        indices, weights = self.gate(flat, input_ids=input_ids)
         routed = self.experts(flat, indices, weights)
         out = routed + self.shared_experts(flat).astype(mx.float32)
-        if self.sharding_group is not None:
+        if self.sharding_group is not None and self.sharding_group.size() > 1:
             out = mx.distributed.all_sum(out, group=self.sharding_group)
         return out.reshape(shape).astype(x.dtype)
 
@@ -607,11 +642,19 @@ def _expand(
 
 
 class DecoderLayer(nn.Module):
-    def __init__(self, args: ModelArgs, layer_id: int):
+    def __init__(
+        self,
+        args: ModelArgs,
+        layer_id: int,
+        *,
+        is_mtp: bool = False,
+        engram: Optional[Any] = None,
+    ):
         super().__init__()
         self.layer_idx = layer_id
-        self.self_attn = Attention(args, layer_id)
-        self.mlp = MoE(args)
+        self.engram = engram
+        self.self_attn = Attention(args, layer_id, is_mtp=is_mtp)
+        self.mlp = MoE(args, is_mtp=is_mtp)
         self.input_layernorm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         self.post_attention_layernorm = nn.RMSNorm(
             args.hidden_size, eps=args.rms_norm_eps
@@ -628,7 +671,15 @@ class DecoderLayer(nn.Module):
         window_idx: mx.array,
         cache: LayerCache,
         shared: dict[str, Optional[mx.array]],
+        input_ids: Optional[mx.array] = None,
+        token_map: Optional[mx.array] = None,
     ) -> tuple[mx.array, mx.array]:
+        if (
+            self.engram is not None
+            and input_ids is not None
+            and token_map is not None
+        ):
+            streams = self.engram(streams, input_ids, cache, token_map=token_map)
         attn_pre, attn_post, attn_comb = self.attn_hc(streams)
         h = self.input_layernorm(collapse(streams, pre_mix))
         h = self.self_attn(
@@ -637,6 +688,9 @@ class DecoderLayer(nn.Module):
         streams = _expand(h, streams, attn_post, attn_comb)
 
         ffn_pre, ffn_post, ffn_comb = self.ffn_hc(streams)
-        h = self.mlp(self.post_attention_layernorm(collapse(streams, attn_pre)))
+        h = self.mlp(
+            self.post_attention_layernorm(collapse(streams, attn_pre)),
+            input_ids=input_ids,
+        )
         streams = _expand(h, streams, ffn_post, ffn_comb)
         return streams, ffn_pre

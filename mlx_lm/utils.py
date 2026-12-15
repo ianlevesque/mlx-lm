@@ -423,15 +423,6 @@ def load_model(
     if model_config is not None:
         config.update(model_config)
 
-    weight_files = glob.glob(str(model_path / "model*.safetensors"))
-
-    if not weight_files and strict:
-        raise FileNotFoundError(f"No safetensors found in {model_path}")
-
-    weights = {}
-    for wf in weight_files:
-        weights.update(mx.load(wf))
-
     if (model_file := config.get("model_file")) is not None:
         if not trust_remote_code:
             raise ValueError(
@@ -449,6 +440,26 @@ def load_model(
         model_class, model_args_class = arch.Model, arch.ModelArgs
     else:
         model_class, model_args_class = get_model_classes(config=config)
+
+    if hasattr(model_class, "load_streaming"):
+        model = model_class.load_streaming(
+            model_path,
+            config,
+            tensor_group=tensor_group,
+        )
+        model.eval()
+        if not lazy:
+            mx.eval(model.parameters())
+        return model, config
+
+    weight_files = glob.glob(str(model_path / "model*.safetensors"))
+
+    if not weight_files and strict:
+        raise FileNotFoundError(f"No safetensors found in {model_path}")
+
+    weights = {}
+    for wf in weight_files:
+        weights.update(mx.load(wf))
 
     if "quantization_config" not in config:
         text_config = config.get("text_config", {})

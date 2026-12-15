@@ -24,6 +24,7 @@ class ModelArgs(BaseModelArgs):
     o_lora_rank: int = 1024
     moe_intermediate_size: int = 2304
     n_routed_experts: int = 384
+    n_shared_experts: int = 1
     num_experts_per_tok: int = 6
     scoring_func: str = "sqrtsoftplus"
     gate_temp: float = 1.0
@@ -51,18 +52,57 @@ class ModelArgs(BaseModelArgs):
     hc_sinkhorn_iters: int = 20
     hc_eps: float = 1e-6
 
+    # Resident Engram tables (layers.{1,14})
     engram_layer_ids: tuple[int, ...] = ()
+    engram_num_embeddings: tuple[int, ...] = ()
+    engram_max_ngram_size: int = 4
+    engram_vocab_size: int = 16000000
+    engram_n_heads: int = 8
+    engram_head_dim: int = 256
+    engram_pad_token_id: int = 2
+    engram_compressed_vocab_size: int = 99092
+
+    # Embedded DSpark (mtp.{0,1,2})
+    num_nextn_predict_layers: int = 0
+    dspark_block_size: int = 5
+    dspark_noise_token_id: int = 128799
+    dspark_target_layer_ids: tuple[int, ...] = ()
+    dspark_markov_rank: int = 256
+    dspark_n_routed_experts: int = 128
+    dspark_num_experts_per_tok: int = 3
+
+    # Vision / Multimodal
+    image_token_id: int = 129264
+    vision_config: Optional[dict[str, Any]] = None
 
     @classmethod
     def from_dict(cls, params: dict[str, Any]) -> "ModelArgs":
+        merged: dict[str, Any] = {}
         if "text_config" in params:
-            params = {**params["text_config"], "model_type": params["model_type"]}
-        return super().from_dict(params)
+            merged.update(params["text_config"])
+        else:
+            merged.update(params)
+        for key in ("model_type", "image_token_id", "vision_config"):
+            if key in params:
+                merged[key] = params[key]
+        return super().from_dict(merged)
 
     def __post_init__(self) -> None:
-        if self.engram_layer_ids:
-            raise ValueError(
-                f"Layers {list(self.engram_layer_ids)} use engram memory, which "
-                "this implementation does not have: the n-gram hash tables, the "
-                "hashed embedding lookup and the engram attention are all missing."
-            )
+        self.compress_ratios = tuple(int(x) for x in self.compress_ratios)
+        self.kv_source_layer_ids = tuple(int(x) for x in self.kv_source_layer_ids)
+        self.index_source_layer_ids = tuple(int(x) for x in self.index_source_layer_ids)
+        self.engram_layer_ids = tuple(int(x) for x in self.engram_layer_ids)
+        self.engram_num_embeddings = tuple(int(x) for x in self.engram_num_embeddings)
+        self.dspark_target_layer_ids = tuple(int(x) for x in self.dspark_target_layer_ids)
+
+    @property
+    def has_engram(self) -> bool:
+        return bool(self.engram_layer_ids)
+
+    @property
+    def has_vision(self) -> bool:
+        return self.vision_config is not None
+
+    @property
+    def has_dspark(self) -> bool:
+        return self.num_nextn_predict_layers > 0 and bool(self.dspark_target_layer_ids)

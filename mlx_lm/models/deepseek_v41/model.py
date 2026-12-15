@@ -1,7 +1,7 @@
 # Copyright © 2026 Apple Inc.
 
 import math
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -10,14 +10,25 @@ from mlx.nn.layers.distributed import shard_inplace, shard_linear
 from mlx_lm.layers.distributed import PipelineMixin
 from mlx_lm.models.deepseek_v41 import checkpoint
 from mlx_lm.models.deepseek_v41.config import ModelArgs
+from mlx_lm.models.deepseek_v41.engram import Geometry, ResidentEngram, build_geometry
 from mlx_lm.models.deepseek_v41.layers import (
     DecoderLayer,
     LayerCache,
     append,
     collapse,
 )
+from mlx_lm.models.deepseek_v41.packed_bf16 import PackedBF16LMHead
+from mlx_lm.models.deepseek_v41.vision import (
+    IMAGE_END,
+    IMAGE_NEW_LINE,
+    IMAGE_SLOT,
+    IMAGE_START,
+    Aligner,
+    VisionTower,
+)
 
 __all__ = [
+    "DSparkMTP",
     "Model",
     "TextModel",
 ]
@@ -146,18 +157,151 @@ def _crossing(args: ModelArgs, boundary: int) -> dict[str, int]:
     return crossing
 
 
-class TextModel(PipelineMixin, nn.Module):
+class DSparkMarkovHead(nn.Module):
     def __init__(self, args: ModelArgs):
         super().__init__()
-        self.embed_tokens = nn.Embedding(args.vocab_size, args.hidden_size)
-        self.layers = [DecoderLayer(args, i) for i in range(args.num_hidden_layers)]
-        self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+        self.embed = nn.Embedding(args.vocab_size, args.dspark_markov_rank)
+        self.head = nn.Linear(args.dspark_markov_rank, args.vocab_size, bias=False)
+
+    def embed_tokens(self, token_ids: mx.array) -> mx.array:
+        return self.embed(token_ids)
+
+    def bias(self, markov_embed: mx.array) -> mx.array:
+        return self.head(markov_embed)
+
+
+class DSparkConfidenceHead(nn.Module):
+    def __init__(self, args: ModelArgs):
+        super().__init__()
+        self.proj = nn.Linear(
+            args.hidden_size + args.dspark_markov_rank, 1, bias=False
+        )
+
+    def __call__(self, hidden: mx.array, markov_embed: mx.array) -> mx.array:
+        joined = mx.concatenate(
+            [hidden.astype(mx.float32), markov_embed.astype(mx.float32)], axis=-1
+        )
+        return self.proj(joined).squeeze(-1)
+
+
+class DSparkMTP(nn.Module):
+    def __init__(
+        self,
+        args: ModelArgs,
+        *,
+        sharding_group: Optional[mx.distributed.Group] = None,
+    ):
+        super().__init__()
         self.args = args
+        n_targets = max(1, len(args.dspark_target_layer_ids))
+        self.main_norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+        self.main_proj = nn.Linear(
+            args.hidden_size * n_targets, args.hidden_size, bias=False
+        )
+        self.layers = [
+            DecoderLayer(args, args.num_hidden_layers + i, is_mtp=True)
+            for i in range(args.num_nextn_predict_layers)
+        ]
+        self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+        self.markov_head = DSparkMarkovHead(args)
+        self.confidence_head = DSparkConfidenceHead(args)
+        self.sharding_group = sharding_group
+
+    def combine_hidden_states(self, aux_hidden_states: list[mx.array]) -> mx.array:
+        return self.main_norm(self.main_proj(mx.concatenate(aux_hidden_states, axis=-1)))
+
+    def make_cache(self) -> list[LayerCache]:
+        return [LayerCache(self.args.sliding_window) for _ in self.layers]
 
     def __call__(
-        self, inputs: mx.array, cache: Optional[list[LayerCache]] = None
+        self,
+        main_x: mx.array,
+        cache: Optional[list[LayerCache]] = None,
+        *,
+        input_ids: Optional[mx.array] = None,
     ) -> mx.array:
-        h = self.embed_tokens(inputs)
+        batch, length, _ = main_x.shape
+        cache = cache or self.make_cache()
+        start_pos = cache[0].offset
+        previous = 0 if cache[0].window is None else cache[0].window.shape[1]
+        window_idx = _window_indices(
+            previous=previous, length=length, window=self.args.sliding_window
+        )
+        window_idx = mx.broadcast_to(window_idx, (batch, *window_idx.shape))
+        streams = mx.broadcast_to(
+            main_x[:, :, None, :],
+            (batch, length, self.args.hc_mult, self.args.hidden_size),
+        )
+        pre_mix = mx.zeros((batch, length, self.args.hc_mult), dtype=mx.float32)
+        pre_mix[..., 0] = 1.0
+        shared: dict[str, Optional[mx.array]] = {}
+        for layer, layer_cache in zip(self.layers, cache, strict=True):
+            streams, pre_mix = layer(
+                streams,
+                pre_mix,
+                start_pos=start_pos,
+                window_idx=window_idx,
+                cache=layer_cache,
+                shared=shared,
+                input_ids=input_ids,
+            )
+        return self.norm(collapse(streams, pre_mix))
+
+
+class TextModel(PipelineMixin, nn.Module):
+    def __init__(
+        self,
+        args: ModelArgs,
+        *,
+        tensor_group: Optional[mx.distributed.Group] = None,
+    ):
+        super().__init__()
+        self.embed_tokens = nn.Embedding(args.vocab_size, args.hidden_size)
+        rank = tensor_group.rank() if tensor_group is not None else 0
+        world = tensor_group.size() if tensor_group is not None else 1
+        geometry: Optional[Geometry] = (
+            build_geometry(
+                layer_ids=args.engram_layer_ids,
+                base_table_size=args.engram_vocab_size,
+                compressed_vocab_size=args.engram_compressed_vocab_size,
+            )
+            if args.has_engram
+            else None
+        )
+        engram_set = set(args.engram_layer_ids)
+        self.layers = [
+            DecoderLayer(
+                args,
+                i,
+                engram=(
+                    ResidentEngram(
+                        args,
+                        i,
+                        geometry=geometry,
+                        rank=rank,
+                        world_size=world,
+                        sharding_group=tensor_group,
+                    )
+                    if i in engram_set
+                    else None
+                ),
+            )
+            for i in range(args.num_hidden_layers)
+        ]
+        self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+        self.args = args
+        self._engram_token_map: Optional[mx.array] = None
+        self._last_dspark_aux: list[mx.array] = []
+
+    def __call__(
+        self,
+        inputs: mx.array,
+        cache: Optional[list[LayerCache]] = None,
+        *,
+        inputs_embeds: Optional[mx.array] = None,
+        capture_dspark_aux: bool = False,
+    ) -> mx.array:
+        h = inputs_embeds if inputs_embeds is not None else self.embed_tokens(inputs)
         batch, length, _ = h.shape
         layers = self.pipeline_layers
         cache = cache or self.make_cache()
@@ -179,6 +323,8 @@ class TextModel(PipelineMixin, nn.Module):
         if rank < size - 1:
             streams, pre_mix = self._receive(streams, start_pos, cache[0], shared)
 
+        target_aux = set(self.args.dspark_target_layer_ids) if capture_dspark_aux else set()
+        captured_aux: list[mx.array] = []
         for layer, layer_cache in zip(layers, cache, strict=True):
             streams, pre_mix = layer(
                 streams,
@@ -187,7 +333,14 @@ class TextModel(PipelineMixin, nn.Module):
                 window_idx=window_idx,
                 cache=layer_cache,
                 shared=shared,
+                input_ids=inputs,
+                token_map=self._engram_token_map,
             )
+            if layer.layer_idx in target_aux:
+                captured_aux.append(
+                    streams.astype(mx.float32).mean(axis=2).astype(streams.dtype)
+                )
+        self._last_dspark_aux = captured_aux
 
         if rank > 0:
             sent = self._send(streams, pre_mix, start_pos, shared)
@@ -278,17 +431,112 @@ class TextModel(PipelineMixin, nn.Module):
 class Model(nn.Module):
     model_args = ModelArgs
 
-    def __init__(self, config: ModelArgs):
+    def __init__(
+        self,
+        config: ModelArgs,
+        *,
+        tensor_group: Optional[mx.distributed.Group] = None,
+    ):
         super().__init__()
         self.args = config
         self.model_type = config.model_type
-        self.model = TextModel(config)
-        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self._is_tp_sharded = tensor_group is not None and tensor_group.size() > 1
+        self.model = TextModel(config, tensor_group=tensor_group)
+        if config.hidden_size % 128 == 0:
+            self.lm_head: nn.Module = PackedBF16LMHead(
+                config.hidden_size, config.vocab_size
+            )
+            self.lm_head.sharding_group = tensor_group
+        else:
+            self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        if config.has_vision and config.vision_config is not None:
+            self.vision = VisionTower(config.vision_config)
+            self.aligner = Aligner(config, config.vision_config)
+            self.image_start = mx.zeros((config.hidden_size,), dtype=mx.bfloat16)
+            self.image_end = mx.zeros((config.hidden_size,), dtype=mx.bfloat16)
+            self.image_newline = mx.zeros((config.hidden_size,), dtype=mx.bfloat16)
+        if config.has_dspark:
+            self.mtp = DSparkMTP(config, sharding_group=tensor_group)
+
+    def encode_image(self, patches: mx.array, vit_grid: tuple[int, int]) -> mx.array:
+        if not self.args.has_vision:
+            raise ValueError("Model was initialized without vision_config")
+        h, w = vit_grid
+        feat = self.vision(patches, h, w)
+        return self.aligner(feat, h, w)
+
+    def build_image_span(
+        self,
+        image_embeds: mx.array,
+        types: Any,
+    ) -> mx.array:
+        """Scatter aligned ViT rows and delimiter embeddings for one image span."""
+        parts = []
+        img_idx = 0
+        for role in list(map(int, types)):
+            if role == IMAGE_SLOT:
+                parts.append(image_embeds[img_idx : img_idx + 1])
+                img_idx += 1
+            elif role == IMAGE_START:
+                parts.append(self.image_start[None, :])
+            elif role == IMAGE_NEW_LINE:
+                parts.append(self.image_newline[None, :])
+            elif role == IMAGE_END:
+                parts.append(self.image_end[None, :])
+            else:
+                raise ValueError(f"Unknown DeepSeek-V4.1 image role: {role}")
+        return mx.concatenate(parts, axis=0)
+
+    def embed_with_images(
+        self,
+        inputs: mx.array,
+        image_spans: list[mx.array],
+    ) -> mx.array:
+        """Replace ``args.image_token_id`` positions in ``embed_tokens(inputs)``."""
+        h = self.model.embed_tokens(inputs)
+        if not image_spans:
+            return h
+        batch, length, dim = h.shape
+        flat_ids = inputs.reshape(-1).tolist()
+        img_concat = mx.concatenate(image_spans, axis=0).astype(h.dtype)
+        flat_h = h.reshape(-1, dim)
+        img_slots = [idx for idx, tok in enumerate(flat_ids) if tok == self.args.image_token_id]
+        if len(img_slots) != img_concat.shape[0]:
+            raise ValueError(
+                f"Expected {len(img_slots)} image placeholder tokens in inputs, got {img_concat.shape[0]} spans"
+            )
+        if img_slots:
+            idx_arr = mx.array(img_slots, dtype=mx.int32)
+            flat_h[idx_arr] = img_concat
+        return flat_h.reshape(batch, length, dim)
 
     def __call__(
-        self, inputs: mx.array, cache: Optional[list[LayerCache]] = None
+        self,
+        inputs: mx.array,
+        cache: Optional[list[LayerCache]] = None,
+        *,
+        inputs_embeds: Optional[mx.array] = None,
+        capture_dspark_aux: bool = False,
     ) -> mx.array:
-        return self.lm_head(self.model(inputs, cache))
+        hidden = self.model(
+            inputs,
+            cache,
+            inputs_embeds=inputs_embeds,
+            capture_dspark_aux=capture_dspark_aux,
+        )
+        return self.lm_head(hidden)
+
+    @classmethod
+    def load_streaming(
+        cls,
+        model_path: Any,
+        config: dict[str, Any],
+        *,
+        tensor_group: Optional[mx.distributed.Group] = None,
+    ) -> "Model":
+        return checkpoint.load_streaming(
+            cls, model_path, config, tensor_group=tensor_group
+        )
 
     def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         return checkpoint.sanitize(self, weights)
@@ -301,7 +549,9 @@ class Model(nn.Module):
             "ffn_hc.",
             "sinks",
             "e_score_correction_bias",
+            "bias_vl",
             "compressor.",
+            "confidence_head.",
         )
 
         def predicate(k: str) -> bool:
@@ -310,15 +560,22 @@ class Model(nn.Module):
         return predicate
 
     def shard(self, group: Optional[mx.distributed.Group] = None) -> None:
+        if self._is_tp_sharded:
+            return
         group = group or mx.distributed.init()
         size, rank = group.size(), group.rank()
+        if size <= 1:
+            return
         heads, groups = self.args.num_attention_heads, self.args.o_groups
         if heads % size or groups % size:
             raise ValueError(
                 f"Tensor parallelism over {size} ranks needs {size} to divide the "
                 f"{heads} attention heads and the {groups} output groups."
             )
-        for layer in self.layers:
+        all_layers = list(self.layers) + (
+            list(self.mtp.layers) if hasattr(self, "mtp") else []
+        )
+        for layer in all_layers:
             attn = layer.self_attn
             attn.q_b_proj = shard_linear(attn.q_b_proj, "all-to-sharded", group=group)
             # An output group reads only its own heads, so a rank keeps whole groups.
@@ -334,6 +591,30 @@ class Model(nn.Module):
                 shard_inplace(mlp.gate_proj, "all-to-sharded", group=group)
                 shard_inplace(mlp.up_proj, "all-to-sharded", group=group)
                 shard_inplace(mlp.down_proj, "sharded-to-all", group=group)
+
+        if isinstance(self.lm_head, PackedBF16LMHead):
+            local_v = self.lm_head.vocab_size // size
+            if (
+                self.lm_head.vocab_size % size == 0
+                and self.lm_head.values.shape[0] == self.lm_head.vocab_size
+            ):
+                start, end = rank * local_v, (rank + 1) * local_v
+                self.lm_head.values = self.lm_head.values[start:end]
+                base_off = int(self.lm_head.row_offsets[start].item())
+                end_off = int(self.lm_head.row_offsets[end].item())
+                self.lm_head.row_offsets = (
+                    self.lm_head.row_offsets[start : end + 1] - base_off
+                )
+                self.lm_head.exception_entries = (
+                    self.lm_head.exception_entries[base_off:end_off]
+                    if end_off > base_off
+                    else mx.zeros((1,), dtype=mx.int32)
+                )
+                self.lm_head.local_vocab_size = local_v
+            self.lm_head.sharding_group = group
+        else:
+            self.lm_head = shard_linear(self.lm_head, "all-to-sharded", group=group)
+        self._is_tp_sharded = True
 
     @property
     def layers(self) -> list[DecoderLayer]:
