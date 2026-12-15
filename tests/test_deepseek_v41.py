@@ -62,10 +62,10 @@ class TestDeepSeekV41Components(unittest.TestCase):
         )
         mx.random.seed(7)
         total_rows = geom.num_embeddings[0]
-        raw_w = mx.random.normal((total_rows, 256), dtype=mx.bfloat16)
+        raw_w = mx.random.normal((total_rows, 256), dtype=mx.bfloat16) * 0.1
         qw, qs = mx.quantize(raw_w, group_size=32, bits=8, mode="mxfp8")
         embed_w = qw.view(mx.uint8)
-        wkv_raw = mx.random.normal((5 * 128, 24 * 256), dtype=mx.bfloat16) * 0.02
+        wkv_raw = mx.random.normal((5 * 128, 24 * 256), dtype=mx.float32) * 0.02
         q_w = mx.random.normal((4, 128), dtype=mx.bfloat16)
         k_w = mx.random.normal((4, 128), dtype=mx.bfloat16)
 

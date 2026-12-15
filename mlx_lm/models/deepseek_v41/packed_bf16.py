@@ -255,7 +255,7 @@ class PackedBF16LMHead(nn.Module):
         self.local_vocab_size = int(vocab_size)
         self.exponent_base = 120
         self.sharding_group: Optional[mx.distributed.Group] = None
-        self.values = mx.zeros(
+        self.weight = mx.zeros(
             (self.local_vocab_size, self.hidden_size + self.hidden_size // 2),
             dtype=mx.uint8,
         )
@@ -264,7 +264,7 @@ class PackedBF16LMHead(nn.Module):
 
     def load_bf16(self, weight: mx.array) -> None:
         packed, base, offsets, entries = pack_bf16_weight(weight)
-        self.values = packed
+        self.weight = packed
         self.exponent_base = base
         self.row_offsets = offsets
         self.exception_entries = entries
@@ -283,7 +283,7 @@ class PackedBF16LMHead(nn.Module):
             (logits,) = _decode_gemv_kernel(
                 inputs=[
                     x_flat.astype(mx.bfloat16),
-                    self.values,
+                    self.weight,
                     self.row_offsets,
                     self.exception_entries,
                 ],
@@ -299,7 +299,7 @@ class PackedBF16LMHead(nn.Module):
         chunk_rows = 16384
         if self.local_vocab_size <= chunk_rows:
             w = unpack_bf16_weight(
-                self.values,
+                self.weight,
                 self.exponent_base,
                 self.row_offsets,
                 self.exception_entries,
@@ -321,7 +321,7 @@ class PackedBF16LMHead(nn.Module):
             else:
                 sub_entries = self.exception_entries
             w_chunk = unpack_bf16_weight(
-                self.values[start:end],
+                self.weight[start:end],
                 self.exponent_base,
                 sub_offsets,
                 sub_entries,

@@ -596,10 +596,10 @@ class Model(nn.Module):
             local_v = self.lm_head.vocab_size // size
             if (
                 self.lm_head.vocab_size % size == 0
-                and self.lm_head.values.shape[0] == self.lm_head.vocab_size
+                and self.lm_head.weight.shape[0] == self.lm_head.vocab_size
             ):
                 start, end = rank * local_v, (rank + 1) * local_v
-                self.lm_head.values = self.lm_head.values[start:end]
+                self.lm_head.weight = self.lm_head.weight[start:end]
                 base_off = int(self.lm_head.row_offsets[start].item())
                 end_off = int(self.lm_head.row_offsets[end].item())
                 self.lm_head.row_offsets = (
