@@ -252,8 +252,8 @@ def _make_engram_gate_kernel() -> Optional[Callable]:
             }
             float hidden_f = float(HIDDEN);
             float dot = s2
-                * metal::rsqrt(s0 / hidden_f + EPS)
-                * metal::rsqrt(s1 / hidden_f + EPS)
+                * metal::rsqrt(s0 / hidden_f + eps_arr[0])
+                * metal::rsqrt(s1 / hidden_f + eps_arr[0])
                 * metal::rsqrt(hidden_f);
             float mag = metal::abs(dot);
             float floored = mag < 1e-6f ? 1e-6f : mag;
@@ -271,7 +271,7 @@ def _make_engram_gate_kernel() -> Optional[Callable]:
     """
     return mx.fast.metal_kernel(
         name="deepseek_v41_engram_gate",
-        input_names=["x", "kv", "norm_w", "ids"],
+        input_names=["x", "kv", "norm_w", "ids", "eps_arr"],
         output_names=["out"],
         source=source,
     )
@@ -440,12 +440,12 @@ def engram_gate(
                 kv.astype(mx.bfloat16).reshape(t, hc_mult + 1, hidden),
                 norm_weights.astype(mx.float32).reshape(hc_mult, hidden),
                 ids.astype(mx.int32),
+                mx.array([float(eps)], dtype=mx.float32),
             ],
             template=[
                 ("HC_MULT", hc_mult),
                 ("HIDDEN", hidden),
                 ("SENTINEL", IMAGE_SENTINEL),
-                ("EPS", float(eps)),
             ],
             grid=(hc_mult * 256, t, 1),
             threadgroup=(256, 1, 1),

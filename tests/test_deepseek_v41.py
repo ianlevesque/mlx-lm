@@ -146,6 +146,28 @@ class TestDeepSeekV41Components(unittest.TestCase):
             atol=1e-2,
         )
 
+        # Also exercise the hidden==5120 Metal engram_gate kernel directly.
+        x5k = mx.random.normal((2, 4, 5120), dtype=mx.bfloat16)
+        kv5k = mx.random.normal((2, 5 * 5120), dtype=mx.bfloat16)
+        nw5k = mx.random.normal((4, 5120), dtype=mx.float32)
+        ids5k = mx.array([5, IMAGE_SENTINEL], dtype=mx.int32)
+        out5k = engram_gate(x5k, kv5k, nw5k, ids5k, eps=1e-20)
+        xf = x5k.astype(mx.float32)
+        kvf = kv5k.reshape(2, 5, 5120).astype(mx.float32)
+        ks, vs = kvf[:, :4, :], kvf[:, 4:5, :]
+        rx = mx.rsqrt(mx.mean(xf * xf, axis=-1, keepdims=True) + 1e-20)
+        rk = mx.rsqrt(mx.mean(ks * ks, axis=-1, keepdims=True) + 1e-20)
+        dot = mx.sum(xf * nw5k[None] * ks, axis=-1, keepdims=True) * rx * rk * (5120**-0.5)
+        sq = mx.sqrt(mx.maximum(mx.abs(dot), 1e-6))
+        ref5k = mx.where((ids5k == IMAGE_SENTINEL)[:, None, None], x5k, (xf + mx.sigmoid(mx.where(dot < 0, -sq, sq)) * vs).astype(mx.bfloat16))
+        mx.eval(out5k, ref5k)
+        np.testing.assert_allclose(
+            np.asarray(out5k.astype(mx.float32)),
+            np.asarray(ref5k.astype(mx.float32)),
+            rtol=2e-2,
+            atol=2e-2,
+        )
+
     def test_packed_bf16_lossless_roundtrip_with_exceptions(self):
         mx.random.seed(11)
         w = (mx.random.normal((64, 256), dtype=mx.bfloat16) * 0.05).astype(mx.bfloat16)
