@@ -12,6 +12,9 @@ __all__ = [
     "engram_gate",
     "engram_hash",
     "engram_lookup_dequant",
+    "hc_collapse",
+    "hc_expand",
+    "hc_post_sinkhorn",
     "sinkhorn",
 ]
 
@@ -278,6 +281,128 @@ def _make_engram_gate_kernel() -> Optional[Callable]:
 
 
 _sinkhorn_kernel = _make_sinkhorn_kernel()
+_hc_post_sinkhorn_kernel = None
+_hc_collapse_kernel = None
+_hc_expand_kernel = None
+if mx.metal.is_available():
+    _hc_post_sinkhorn_kernel = mx.fast.metal_kernel(
+        name="deepseek_v41_hc_post_sinkhorn",
+        input_names=["raw_mix", "scale", "base", "eps"],
+        output_names=["pre_out", "post_out", "comb_out"],
+        source="""
+        uint n = thread_position_in_grid.x;
+        if (n >= uint(raw_mix_shape[0])) {
+            return;
+        }
+        uint mix_stride = uint(2 * HC + HC * HC);
+        const device float* r = raw_mix + size_t(n) * size_t(mix_stride);
+        float s0 = scale[0];
+        float s1 = scale[1];
+        float s2 = scale[2];
+        float e = eps[0];
+
+        for (uint i = 0; i < uint(HC); i++) {
+            float vp = r[i] * s0 + base[i];
+            pre_out[size_t(n) * uint(HC) + i] = (1.0f / (1.0f + metal::exp(-vp))) + e;
+
+            float vq = r[uint(HC) + i] * s1 + base[uint(HC) + i];
+            post_out[size_t(n) * uint(HC) + i] = 2.0f / (1.0f + metal::exp(-vq));
+        }
+
+        float m[HC * HC];
+        for (uint a = 0; a < uint(HC); a++) {
+            uint row_off = 2u * uint(HC) + a * uint(HC);
+            float z[HC];
+            float mxv = r[row_off] * s2 + base[row_off];
+            z[0] = mxv;
+            for (uint b = 1; b < uint(HC); b++) {
+                float zv = r[row_off + b] * s2 + base[row_off + b];
+                z[b] = zv;
+                mxv = metal::max(mxv, zv);
+            }
+            float wsum = 0.0f;
+            float w[HC];
+            for (uint b = 0; b < uint(HC); b++) {
+                float ev = metal::exp(z[b] - mxv);
+                w[b] = ev;
+                wsum += ev;
+            }
+            float inv = 1.0f / wsum;
+            for (uint b = 0; b < uint(HC); b++) {
+                m[a * uint(HC) + b] = w[b] * inv + e;
+            }
+        }
+
+        for (int t = 0; t < 2 * ITERS - 1; t++) {
+            bool rows = (t % 2) == 1;
+            for (uint a = 0; a < uint(HC); a++) {
+                float s = 0.0f;
+                for (uint b = 0; b < uint(HC); b++) {
+                    s += rows ? m[a * uint(HC) + b] : m[b * uint(HC) + a];
+                }
+                float d = s + e;
+                for (uint b = 0; b < uint(HC); b++) {
+                    uint k = rows ? (a * uint(HC) + b) : (b * uint(HC) + a);
+                    m[k] = m[k] / d;
+                }
+            }
+        }
+        size_t c_base = size_t(n) * size_t(HC * HC);
+        for (uint k = 0; k < uint(HC * HC); k++) {
+            comb_out[c_base + k] = m[k];
+        }
+        """,
+    )
+    _hc_collapse_kernel = mx.fast.metal_kernel(
+        name="deepseek_v41_hc_collapse",
+        input_names=["streams", "mix"],
+        output_names=["out"],
+        source="""
+        uint d = thread_position_in_grid.x;
+        uint n = thread_position_in_grid.y;
+        uint N = uint(streams_shape[0]);
+        uint H = uint(streams_shape[2]);
+        if (n >= N || d >= H) {
+            return;
+        }
+        float acc = 0.0f;
+        size_t s_base = size_t(n) * size_t(HC) * size_t(H) + size_t(d);
+        size_t m_base = size_t(n) * size_t(HC);
+        for (uint h = 0; h < uint(HC); h++) {
+            acc = fma(mix[m_base + h], float(streams[s_base + size_t(h) * size_t(H)]), acc);
+        }
+        out[size_t(n) * size_t(H) + size_t(d)] = T(acc);
+        """,
+    )
+    _hc_expand_kernel = mx.fast.metal_kernel(
+        name="deepseek_v41_hc_expand",
+        input_names=["x", "residual", "post", "comb"],
+        output_names=["out"],
+        source="""
+        uint d = thread_position_in_grid.x;
+        uint n = thread_position_in_grid.y;
+        uint N = uint(residual_shape[0]);
+        uint H = uint(residual_shape[2]);
+        if (n >= N || d >= H) {
+            return;
+        }
+        float xv = float(x[size_t(n) * size_t(H) + size_t(d)]);
+        float r[HC];
+        size_t s_base = size_t(n) * size_t(HC) * size_t(H) + size_t(d);
+        for (uint a = 0; a < uint(HC); a++) {
+            r[a] = float(residual[s_base + size_t(a) * size_t(H)]);
+        }
+        size_t p_base = size_t(n) * size_t(HC);
+        size_t c_base = size_t(n) * size_t(HC * HC);
+        for (uint j = 0; j < uint(HC); j++) {
+            float acc = post[p_base + j] * xv;
+            for (uint a = 0; a < uint(HC); a++) {
+                acc = fma(comb[c_base + a * uint(HC) + j], r[a], acc);
+            }
+            out[s_base + size_t(j) * size_t(H)] = T(acc);
+        }
+        """,
+    )
 _engram_hash_kernel = _make_engram_hash_kernel()
 _engram_lookup_kernel = _make_engram_lookup_kernel()
 _engram_gate_kernel = _make_engram_gate_kernel()
@@ -307,6 +432,112 @@ def sinkhorn(comb: mx.array, *, iters: int, eps: mx.array) -> mx.array:
         output_dtypes=[mx.float32],
     )
     return out.reshape(comb.shape)
+
+
+def hc_post_sinkhorn(
+    raw_mix: mx.array,
+    scale: mx.array,
+    base: mx.array,
+    scale_ids: mx.array,
+    eps: mx.array,
+    *,
+    hc: int,
+    hc_eps: float,
+    iters: int,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Fused HyperConnection post-projection activation, softmax, and Sinkhorn."""
+    lead = raw_mix.shape[:-1]
+    n = int(raw_mix.size // raw_mix.shape[-1])
+    if (
+        _hc_post_sinkhorn_kernel is not None
+        and mx.default_device() == mx.gpu
+        and iters >= 1
+        and n > 0
+        and hc <= 8
+    ):
+        pre, post, comb = _hc_post_sinkhorn_kernel(
+            inputs=[
+                mx.contiguous(raw_mix.astype(mx.float32).reshape(n, -1)),
+                mx.contiguous(scale.astype(mx.float32)),
+                mx.contiguous(base.astype(mx.float32)),
+                eps,
+            ],
+            template=[("HC", hc), ("ITERS", iters)],
+            grid=(n, 1, 1),
+            threadgroup=(min(n, 256), 1, 1),
+            output_shapes=[(n, hc), (n, hc), (n, hc, hc)],
+            output_dtypes=[mx.float32, mx.float32, mx.float32],
+        )
+        return pre.reshape(*lead, hc), post.reshape(*lead, hc), comb.reshape(*lead, hc, hc)
+
+    mix = raw_mix.astype(mx.float32) * scale[scale_ids] + base
+    pre, post, comb = mx.split(mix, [hc, 2 * hc], axis=-1)
+    pre = mx.sigmoid(pre) + hc_eps
+    post = 2.0 * mx.sigmoid(post)
+    comb = comb.reshape(*lead, hc, hc)
+    comb = mx.softmax(comb, axis=-1) + hc_eps
+    return pre, post, sinkhorn(comb, iters=iters, eps=eps)
+
+
+def hc_collapse(streams: mx.array, mix: mx.array) -> mx.array:
+    """Collapse ``[B, L, HC, H]`` streams using FP32 ``mix [B, L, HC]``."""
+    lead = streams.shape[:-2]
+    hc, hidden = streams.shape[-2], streams.shape[-1]
+    n = int(streams.size // (hc * hidden)) if hidden and hc else 0
+    if (
+        _hc_collapse_kernel is not None
+        and mx.default_device() == mx.gpu
+        and n > 0
+        and streams.dtype in (mx.bfloat16, mx.float16, mx.float32)
+    ):
+        (out,) = _hc_collapse_kernel(
+            inputs=[
+                mx.contiguous(streams.reshape(n, hc, hidden)),
+                mx.contiguous(mix.astype(mx.float32).reshape(n, hc)),
+            ],
+            template=[("T", streams.dtype), ("HC", hc)],
+            grid=(hidden, n, 1),
+            threadgroup=(min(hidden, 256), 1, 1),
+            output_shapes=[(n, hidden)],
+            output_dtypes=[streams.dtype],
+        )
+        return out.reshape(*lead, hidden)
+
+    out = mx.sum(mix[..., None] * streams.astype(mx.float32), axis=-2)
+    return out.astype(streams.dtype)
+
+
+def hc_expand(
+    x: mx.array, residual: mx.array, post: mx.array, comb: mx.array
+) -> mx.array:
+    """Fuse HyperConnection stream mixing ``post * x + sum(comb * residual)``."""
+    lead = residual.shape[:-2]
+    hc, hidden = residual.shape[-2], residual.shape[-1]
+    n = int(residual.size // (hc * hidden)) if hidden and hc else 0
+    if (
+        _hc_expand_kernel is not None
+        and mx.default_device() == mx.gpu
+        and n > 0
+        and residual.dtype in (mx.bfloat16, mx.float16, mx.float32)
+    ):
+        (out,) = _hc_expand_kernel(
+            inputs=[
+                mx.contiguous(x.astype(residual.dtype).reshape(n, hidden)),
+                mx.contiguous(residual.reshape(n, hc, hidden)),
+                mx.contiguous(post.astype(mx.float32).reshape(n, hc)),
+                mx.contiguous(comb.astype(mx.float32).reshape(n, hc, hc)),
+            ],
+            template=[("T", residual.dtype), ("HC", hc)],
+            grid=(hidden, n, 1),
+            threadgroup=(min(hidden, 256), 1, 1),
+            output_shapes=[(n, hc, hidden)],
+            output_dtypes=[residual.dtype],
+        )
+        return out.reshape(*lead, hc, hidden)
+
+    mixed = mx.sum(comb[..., None] * residual[..., :, None, :], axis=2)
+    out = post[..., None] * x[..., None, :] + mixed
+    return out.astype(residual.dtype)
 
 
 def engram_hash(

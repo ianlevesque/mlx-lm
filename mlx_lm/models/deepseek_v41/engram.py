@@ -252,11 +252,19 @@ class ResidentEngram(nn.Module):
             return streams
 
         flat_ids = input_ids.reshape(-1).astype(mx.int32)
-        starts = mx.arange(batch + 1, dtype=mx.int32) * length
-        if cache.engram_history is None or cache.engram_history.shape != (batch, 3):
-            history = mx.full((batch, 3), -1, dtype=mx.int32)
+        packed_starts = getattr(cache, "engram_cu_seqlens", None)
+        packed_history = getattr(cache, "engram_history_batch", None)
+        if packed_starts is not None and packed_history is not None:
+            starts = packed_starts
+            history = packed_history
         else:
-            history = cache.engram_history
+            starts = mx.arange(batch + 1, dtype=mx.int32) * length
+            if cache.engram_history is None or cache.engram_history.shape != (batch, 3):
+                history = mx.full((batch, 3), -1, dtype=mx.int32)
+            else:
+                history = cache.engram_history
+            combined = mx.concatenate([history, input_ids.astype(mx.int32)], axis=1)
+            cache.engram_history = combined[:, -3:]
 
         row_ids = engram_hash(
             flat_ids,
@@ -268,8 +276,6 @@ class ResidentEngram(nn.Module):
             self._offsets,
             self._col_ids,
         )
-        combined = mx.concatenate([history, input_ids.astype(mx.int32)], axis=1)
-        cache.engram_history = combined[:, -3:]
 
         local_rows = engram_lookup_dequant(self.embed.weight, self.embed.scale, row_ids)
         kv = self.wkv(local_rows)

@@ -21,6 +21,10 @@ from mlx_lm.models.deepseek_v41.kernels import (
     engram_gate,
     engram_hash,
     engram_lookup_dequant,
+    hc_collapse,
+    hc_expand,
+    hc_post_sinkhorn,
+    sinkhorn,
 )
 from mlx_lm.models.deepseek_v41.packed_bf16 import PackedBF16LMHead, pack_bf16_weight, unpack_bf16_weight
 from mlx_lm.models.deepseek_v41.vision import (
@@ -466,6 +470,121 @@ class TestDeepSeekV41Components(unittest.TestCase):
             self.assertEqual(draft_ids.shape, (1, args.dspark_block_size))
             self.assertEqual(draft_logits.shape, (1, args.dspark_block_size, 64))
             self.assertEqual(conf.shape, (1, args.dspark_block_size))
+
+            # Fast return_logits=False path must match return_logits=True exactly.
+            mtp_cache_fast = model.mtp.make_cache()
+            draft_ids_fast, logits_none, conf_fast = model.mtp.draft_block(
+                model,
+                mx.array([23], dtype=mx.int32),
+                mtp_cache_fast,
+                main_x=main_x,
+                return_logits=False,
+            )
+            mx.eval(draft_ids_fast, conf_fast)
+            self.assertIsNone(logits_none)
+            np.testing.assert_array_equal(np.asarray(draft_ids_fast), np.asarray(draft_ids))
+            np.testing.assert_allclose(
+                np.asarray(conf_fast), np.asarray(conf), rtol=1e-4, atol=1e-4
+            )
+
+    def test_hc_kernels_and_packed_engram_history(self):
+        mx.random.seed(19)
+        raw_mix = mx.random.normal((2, 3, 24), dtype=mx.float32)
+        scale = mx.array([0.8, 1.1, 0.9], dtype=mx.float32)
+        base = mx.random.normal((24,), dtype=mx.float32) * 0.1
+        scale_ids = mx.array([0] * 4 + [1] * 4 + [2] * 16)
+        eps_val = 1e-6
+        eps_arr = mx.array([eps_val], dtype=mx.float32)
+
+        pre, post, comb = hc_post_sinkhorn(
+            raw_mix, scale, base, scale_ids, eps_arr, hc=4, hc_eps=eps_val, iters=20
+        )
+        mix_ref = raw_mix * scale[scale_ids] + base
+        p0, q0, c0 = mx.split(mix_ref, [4, 8], axis=-1)
+        pre_ref = mx.sigmoid(p0) + eps_val
+        post_ref = 2.0 * mx.sigmoid(q0)
+        c0 = mx.softmax(c0.reshape(2, 3, 4, 4), axis=-1) + eps_val
+        comb_ref = c0 / (mx.sum(c0, axis=-2, keepdims=True) + eps_val)
+        for _ in range(19):
+            comb_ref = comb_ref / (mx.sum(comb_ref, axis=-1, keepdims=True) + eps_val)
+            comb_ref = comb_ref / (mx.sum(comb_ref, axis=-2, keepdims=True) + eps_val)
+
+        streams = mx.random.normal((2, 3, 4, 128), dtype=mx.bfloat16)
+        col = hc_collapse(streams, pre)
+        col_ref = mx.sum(pre_ref[..., None] * streams.astype(mx.float32), axis=2).astype(
+            mx.bfloat16
+        )
+        x = mx.random.normal((2, 3, 128), dtype=mx.bfloat16)
+        exp = hc_expand(x, streams, post, comb)
+        exp_ref = (
+            post_ref[..., None] * x[..., None, :]
+            + mx.sum(comb_ref[..., None] * streams[..., :, None, :], axis=2)
+        ).astype(mx.bfloat16)
+        mx.eval(pre, post, comb, pre_ref, post_ref, comb_ref, col, col_ref, exp, exp_ref)
+        np.testing.assert_allclose(np.asarray(pre), np.asarray(pre_ref), rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(np.asarray(post), np.asarray(post_ref), rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(np.asarray(comb), np.asarray(comb_ref), rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(
+            np.asarray(col.astype(mx.float32)),
+            np.asarray(col_ref.astype(mx.float32)),
+            rtol=2e-2,
+            atol=2e-2,
+        )
+        np.testing.assert_allclose(
+            np.asarray(exp.astype(mx.float32)),
+            np.asarray(exp_ref.astype(mx.float32)),
+            rtol=2e-2,
+            atol=2e-2,
+        )
+
+        # Packed multi-request ResidentEngram using explicit cu_seqlens + history.
+        geom = build_geometry(layer_ids=(1,), base_table_size=17, compressed_vocab_size=64)
+        args = ModelArgs(
+            hidden_size=128,
+            vocab_size=64,
+            engram_layer_ids=(1,),
+            engram_num_embeddings=geom.num_embeddings,
+            engram_vocab_size=17,
+            engram_compressed_vocab_size=64,
+        )
+        engram = ResidentEngram(args, 1, geometry=geom, rank=0, world_size=1)
+        qw, qs = mx.quantize(
+            mx.random.normal((geom.num_embeddings[0], 256), dtype=mx.bfloat16) * 0.1,
+            group_size=32,
+            bits=8,
+            mode="mxfp8",
+        )
+        engram.embed.weight = qw.view(mx.uint8)
+        engram.embed.scale = qs
+        engram.q_weight = mx.random.normal((4, 128), dtype=mx.bfloat16)
+        engram.k_weight = mx.random.normal((4, 128), dtype=mx.bfloat16)
+        engram.wkv.weight = mx.random.normal((5 * 128, 24 * 256), dtype=mx.float32) * 0.02
+        tmap = mx.arange(64, dtype=mx.int64)
+
+        full_seq = mx.array([[5, 6, 7, 8, 9, 10]], dtype=mx.int32)
+        s_in = mx.random.normal((1, 6, 4, 128), dtype=mx.bfloat16)
+
+        class _Cache:
+            def __init__(self):
+                self.engram_history = None
+                self.engram_cu_seqlens = None
+                self.engram_history_batch = None
+
+        c_unpacked = _Cache()
+        out_p1 = engram(s_in[:, :4], full_seq[:, :4], c_unpacked, token_map=tmap)
+        out_p2 = engram(s_in[:, 4:], full_seq[:, 4:], c_unpacked, token_map=tmap)
+
+        c_packed = _Cache()
+        c_packed.engram_cu_seqlens = mx.array([0, 2], dtype=mx.int32)
+        c_packed.engram_history_batch = mx.array([[6, 7, 8]], dtype=mx.int32)
+        out_packed_p2 = engram(s_in[:, 4:], full_seq[:, 4:], c_packed, token_map=tmap)
+        mx.eval(out_p1, out_p2, out_packed_p2)
+        np.testing.assert_allclose(
+            np.asarray(out_packed_p2.astype(mx.float32)),
+            np.asarray(out_p2.astype(mx.float32)),
+            rtol=1e-4,
+            atol=1e-4,
+        )
 
 
 if __name__ == "__main__":

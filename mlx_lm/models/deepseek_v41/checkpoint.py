@@ -817,11 +817,27 @@ def load_streaming(
                     lambda arr: setattr(mtp.confidence_head.proj, "weight", arr.astype(mx.float32)),
                 ),
                 ("mtp.2.markov_head.embed.weight", lambda arr: setattr(mtp.markov_head.embed, "weight", arr)),
-                ("mtp.2.markov_head.head.weight", lambda arr: setattr(mtp.markov_head.head, "weight", arr)),
             ):
                 if k_name in meta:
                     consumed.add(k_name)
                     fn(_read_full(pool, meta[k_name]))
+            kmh = "mtp.2.markov_head.head.weight"
+            if kmh in meta:
+                consumed.add(kmh)
+                mh_tm = meta[kmh]
+                if world > 1 and args.vocab_size % world == 0:
+                    per_v = args.vocab_size // world
+                    mh_arr = _to_mx(
+                        _read_rows_np(pool, mh_tm, rank * per_v, (rank + 1) * per_v),
+                        mh_tm.dtype,
+                        (per_v, args.dspark_markov_rank),
+                    )
+                    mtp.markov_head.head = nn.Linear(
+                        args.dspark_markov_rank, per_v, bias=False
+                    )
+                    mtp.markov_head.head.weight = mh_arr
+                else:
+                    mtp.markov_head.head.weight = _read_full(pool, mh_tm)
             kw_mp = "mtp.0.main_proj.weight"
             ks_mp = "mtp.0.main_proj.scale"
             if kw_mp in meta:

@@ -235,10 +235,11 @@ class DSparkMTP(nn.Module):
         *,
         main_x: Optional[mx.array] = None,
         num_draft_tokens: Optional[int] = None,
-    ) -> tuple[mx.array, mx.array, mx.array]:
+        return_logits: bool = True,
+    ) -> tuple[mx.array, Optional[mx.array], mx.array]:
         """Run one parallel DSpark block forward and Markov chain readout.
 
-        Returns ``(draft_token_ids [B, K], logits [B, K, V], confidence_logits [B, K])``.
+        Returns ``(draft_token_ids [B, K], logits [B, K, V] | None, confidence_logits [B, K])``.
         """
         if main_x is not None:
             self.ingest_kv(main_x, cache)
@@ -266,25 +267,81 @@ class DSparkMTP(nn.Module):
                 streams, pre_mix, start_pos=start_pos, cache=layer_cache
             )
         hidden = self.norm(collapse(streams, pre_mix))[:, :n_draft, :]
-        base_logits = target_model.lm_head(hidden).astype(mx.float32)
+
+        group = self.sharding_group
+        sharded_vocab = (
+            group is not None
+            and group.size() > 1
+            and isinstance(target_model.lm_head, PackedBF16LMHead)
+            and self.markov_head.head.weight.shape[0] == target_model.lm_head.local_vocab_size
+        )
         prev = anchor_ids.astype(mx.int32)
         out_toks: list[mx.array] = []
         logits_steps: list[mx.array] = []
         markov_embeds: list[mx.array] = []
-        for i in range(n_draft):
-            m_emb = self.markov_head.embed_tokens(prev)
-            markov_embeds.append(m_emb[:, None, :])
-            step_logits = base_logits[:, i, :] + self.markov_head.bias(m_emb).astype(
-                mx.float32
+
+        if sharded_vocab:
+            assert group is not None
+            world, rank = group.size(), group.rank()
+            local_v = target_model.lm_head.local_vocab_size
+            base_local = (
+                target_model.lm_head._project_local(
+                    hidden.reshape(-1, hidden.shape[-1])
+                )
+                .reshape(batch, n_draft, local_v)
+                .astype(mx.float32)
             )
-            logits_steps.append(step_logits[:, None, :])
-            prev = mx.argmax(step_logits, axis=-1).astype(mx.int32)
-            out_toks.append(prev[:, None])
+            for i in range(n_draft):
+                m_emb = self.markov_head.embed_tokens(prev)
+                markov_embeds.append(m_emb[:, None, :])
+                step_local = base_local[:, i, :] + self.markov_head.bias(
+                    m_emb
+                ).astype(mx.float32)
+                if return_logits:
+                    gathered = mx.distributed.all_gather(step_local, group=group)
+                    step_full = (
+                        gathered.reshape(world, batch, local_v)
+                        .transpose(1, 0, 2)
+                        .reshape(batch, world * local_v)
+                    )[:, : self.args.vocab_size]
+                    logits_steps.append(step_full[:, None, :])
+                    prev = mx.argmax(step_full, axis=-1).astype(mx.int32)
+                else:
+                    local_idx = mx.argmax(step_local, axis=-1).astype(mx.int32)
+                    local_max = mx.take_along_axis(
+                        step_local, local_idx[:, None], axis=-1
+                    ).squeeze(-1)
+                    pair = mx.stack(
+                        [local_max.view(mx.int32), local_idx + rank * local_v], axis=-1
+                    )
+                    gathered = mx.distributed.all_gather(pair, group=group).reshape(
+                        world, batch, 2
+                    )
+                    scores = gathered[:, :, 0].view(mx.float32)
+                    ids_all = gathered[:, :, 1]
+                    best_rank = mx.argmax(scores, axis=0)
+                    prev = mx.take_along_axis(
+                        ids_all, best_rank[None, :], axis=0
+                    )[0].astype(mx.int32)
+                out_toks.append(prev[:, None])
+        else:
+            base_logits = target_model.lm_head(hidden).astype(mx.float32)
+            for i in range(n_draft):
+                m_emb = self.markov_head.embed_tokens(prev)
+                markov_embeds.append(m_emb[:, None, :])
+                step_logits = base_logits[:, i, :] + self.markov_head.bias(
+                    m_emb
+                ).astype(mx.float32)
+                if return_logits:
+                    logits_steps.append(step_logits[:, None, :])
+                prev = mx.argmax(step_logits, axis=-1).astype(mx.int32)
+                out_toks.append(prev[:, None])
+
         markov_stack = mx.concatenate(markov_embeds, axis=1)
         conf_logits = self.confidence_head(hidden, markov_stack)
         return (
             mx.concatenate(out_toks, axis=1),
-            mx.concatenate(logits_steps, axis=1),
+            mx.concatenate(logits_steps, axis=1) if return_logits else None,
             conf_logits,
         )
 
@@ -367,6 +424,7 @@ class TextModel(PipelineMixin, nn.Module):
         self.args = args
         self._engram_token_map: Optional[mx.array] = None
         self._last_dspark_aux: list[mx.array] = []
+        self._capture_dspark_aux_override: bool = False
 
     def __call__(
         self,
@@ -398,7 +456,8 @@ class TextModel(PipelineMixin, nn.Module):
         if rank < size - 1:
             streams, pre_mix = self._receive(streams, start_pos, cache[0], shared)
 
-        target_aux = set(self.args.dspark_target_layer_ids) if capture_dspark_aux else set()
+        capture_aux = capture_dspark_aux or self._capture_dspark_aux_override
+        target_aux = set(self.args.dspark_target_layer_ids) if capture_aux else set()
         captured_aux: list[mx.array] = []
         for layer, layer_cache in zip(layers, cache, strict=True):
             streams, pre_mix = layer(
@@ -684,8 +743,21 @@ class Model(nn.Module):
                 )
                 self.lm_head.local_vocab_size = local_v
             self.lm_head.sharding_group = group
+            self.lm_head.refresh_exception_flag()
         else:
             self.lm_head = shard_linear(self.lm_head, "all-to-sharded", group=group)
+        if (
+            hasattr(self, "mtp")
+            and self.args.vocab_size % size == 0
+            and self.mtp.markov_head.head.weight.shape[0] == self.args.vocab_size
+        ):
+            local_v = self.args.vocab_size // size
+            start, end = rank * local_v, (rank + 1) * local_v
+            sliced = self.mtp.markov_head.head.weight[start:end]
+            new_head = nn.Linear(self.args.dspark_markov_rank, local_v, bias=False)
+            new_head.weight = sliced
+            self.mtp.markov_head.head = new_head
+            self.mtp.sharding_group = group
         self._is_tp_sharded = True
 
     @property

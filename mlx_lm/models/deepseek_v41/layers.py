@@ -1,5 +1,6 @@
 # Copyright © 2026 Apple Inc.
 
+from functools import partial
 from typing import Any, Optional
 
 import mlx.core as mx
@@ -9,7 +10,13 @@ from mlx_lm.layers.common import swiglu
 from mlx_lm.layers.moe import SwitchGLU, SwitchLinear
 from mlx_lm.layers.rope import YarnRoPE
 from mlx_lm.models.deepseek_v41.config import ModelArgs
-from mlx_lm.models.deepseek_v41.kernels import IMAGE_SENTINEL, sinkhorn
+from mlx_lm.models.deepseek_v41.kernels import (
+    IMAGE_SENTINEL,
+    hc_collapse,
+    hc_expand,
+    hc_post_sinkhorn,
+    sinkhorn,
+)
 
 __all__ = [
     "Attention",
@@ -113,21 +120,25 @@ class LayerCache:
         return sum(a.nbytes for a in arrays if a is not None)
 
 
+@partial(mx.compile, shapeless=True)
+def _clamped_swiglu_f32(up: mx.array, gate: mx.array, limit: float) -> mx.array:
+    g = gate.astype(mx.float32)
+    u = up.astype(mx.float32)
+    if limit > 0:
+        g = mx.minimum(g, limit)
+        u = mx.clip(u, -limit, limit)
+    return (nn.silu(g) * u).astype(up.dtype)
+
+
 class DeepseekV41SwiGLU(nn.Module):
     """DeepSeek-V4.1's clamped SwiGLU activation."""
 
     def __init__(self, limit: float):
         super().__init__()
-        self.limit = limit
+        self.limit = float(limit)
 
     def __call__(self, up: mx.array, gate: mx.array) -> mx.array:
-        dtype = up.dtype
-        gate = gate.astype(mx.float32)
-        up = up.astype(mx.float32)
-        if self.limit > 0:
-            gate = mx.minimum(gate, self.limit)
-            up = mx.clip(up, -self.limit, self.limit)
-        return swiglu(gate, up).astype(dtype)
+        return _clamped_swiglu_f32(up, gate, self.limit)
 
 
 class Compressor(nn.Module):
@@ -570,7 +581,8 @@ class Router(nn.Module):
         self, x: mx.array, input_ids: Optional[mx.array] = None
     ) -> tuple[mx.array, mx.array]:
         logits = x.astype(mx.float32) @ self.weight.astype(mx.float32).T
-        logits = logits / self.gate_temp
+        if self.gate_temp != 1.0:
+            logits = logits / self.gate_temp
         if self.score_func == "sigmoid":
             scores = mx.sigmoid(logits)
         elif self.score_func == "softmax":
@@ -678,26 +690,27 @@ class HyperConnection(nn.Module):
         # The reference normalizes in float32.
         flat = streams.reshape(*streams.shape[:2], -1).astype(mx.float32)
         flat = mx.fast.rms_norm(flat, weight=None, eps=self.norm_eps)
-        mix = (flat @ self.fn.T) * self.scale[self._scale_ids] + self.base
-        pre, post, comb = mx.split(mix, [self.hc, 2 * self.hc], axis=-1)
-        pre = mx.sigmoid(pre) + self.hc_eps
-        post = 2.0 * mx.sigmoid(post)
-        comb = comb.reshape(*comb.shape[:-1], self.hc, self.hc)
-        comb = mx.softmax(comb, axis=-1) + self.hc_eps
-        return pre, post, sinkhorn(comb, iters=self.iters, eps=self._eps)
+        raw_mix = flat @ self.fn.T
+        return hc_post_sinkhorn(
+            raw_mix,
+            self.scale,
+            self.base,
+            self._scale_ids,
+            self._eps,
+            hc=self.hc,
+            hc_eps=self.hc_eps,
+            iters=self.iters,
+        )
 
 
 def collapse(streams: mx.array, mix: mx.array) -> mx.array:
-    out = mx.sum(mix[..., None] * streams.astype(mx.float32), axis=2)
-    return out.astype(streams.dtype)
+    return hc_collapse(streams, mix)
 
 
 def _expand(
     x: mx.array, residual: mx.array, post: mx.array, comb: mx.array
 ) -> mx.array:
-    mixed = mx.sum(comb[..., None] * residual[..., :, None, :], axis=2)
-    out = post[..., None] * x[..., None, :] + mixed
-    return out.astype(residual.dtype)
+    return hc_expand(x, residual, post, comb)
 
 
 class DecoderLayer(nn.Module):
