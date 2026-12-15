@@ -345,7 +345,8 @@ def _load_switch_linear_mxfp8(
         s_np = _read_rows_np(pool, s_meta, sr0, sr1).reshape(
             local_groups, s_per_group, s_meta.shape[1]
         )
-        s_np = np.repeat(s_np, 32, axis=-2)[:, :per_group_rows, :]
+        if s_per_group != per_group_rows:
+            s_np = np.repeat(s_np, 32, axis=-2)[:, :per_group_rows, :]
         sw = QuantizedSwitchLinear(32, 32, 1, bias=False, group_size=32, bits=8, mode="mxfp8")
         sw.weight = mx.array(np.ascontiguousarray(w_np).view(np.uint32))
         sw.scales = mx.array(np.ascontiguousarray(s_np, dtype=np.uint8))

@@ -221,8 +221,6 @@ class TestDeepSeekV41Components(unittest.TestCase):
         self.assertEqual(out.shape, (1, 7, 128))
 
     def test_load_streaming_tp1_vs_tp2_equivalence(self):
-        from safetensors.numpy import save_file
-
         with tempfile.TemporaryDirectory() as tmp:
             ckpt = Path(tmp)
             _, compressed_vocab = _make_test_tokenizer(ckpt, 64)
@@ -310,11 +308,10 @@ class TestDeepSeekV41Components(unittest.TestCase):
             rng = np.random.default_rng(123)
 
             def bf16_np(shape, scale=0.05):
-                arr = mx.array((rng.standard_normal(shape) * scale).astype(np.float32)).astype(mx.bfloat16)
-                return np.asarray(arr.view(mx.uint16))
+                return mx.array((rng.standard_normal(shape) * scale).astype(np.float32)).astype(mx.bfloat16)
 
             def f32_np(shape, scale=0.05):
-                return (rng.standard_normal(shape) * scale).astype(np.float32)
+                return mx.array((rng.standard_normal(shape) * scale).astype(np.float32))
 
             def q_mxfp8(shape, scale=0.05):
                 w = mx.array((rng.standard_normal(shape) * scale).astype(np.float32)).astype(mx.bfloat16)
@@ -322,15 +319,15 @@ class TestDeepSeekV41Components(unittest.TestCase):
                 mx.eval(qw, qs)
                 # Compress row scales 32:1 matching published DeepSeek-V4.1 blocks.
                 qs_blk = np.asarray(qs)[::32, :].copy()
-                return np.asarray(qw.view(mx.uint8)), qs_blk
+                return qw.view(mx.uint8), mx.array(qs_blk, dtype=mx.uint8)
 
             def q_mxfp4(shape, scale=0.05):
                 w = mx.array((rng.standard_normal(shape) * scale).astype(np.float32)).astype(mx.bfloat16)
                 qw, qs = mx.quantize(w, group_size=32, bits=4, mode="mxfp4")
                 mx.eval(qw, qs)
-                return np.asarray(qw.view(mx.uint8)), np.asarray(qs)
+                return qw.view(mx.int8), qs
 
-            tensors: dict[str, np.ndarray] = {
+            tensors: dict[str, mx.array] = {
                 "embed.weight": bf16_np((64, 128)),
                 "head.weight": bf16_np((64, 128)),
                 "norm.weight": bf16_np((128,), 1.0),
@@ -392,8 +389,9 @@ class TestDeepSeekV41Components(unittest.TestCase):
                 if is_layer and idx == 0:
                     ew, es = q_mxfp8((geom.num_embeddings[0], 256))
                     tensors[f"{prefix}.engram.embed.weight"] = ew
-                    tensors[f"{prefix}.engram.embed.scale"] = rng.integers(
-                        124, 129, size=(geom.num_embeddings[0], 8), dtype=np.uint8
+                    tensors[f"{prefix}.engram.embed.scale"] = mx.array(
+                        rng.integers(124, 129, size=(geom.num_embeddings[0], 8), dtype=np.uint8),
+                        dtype=mx.uint8,
                     )
                     tensors[f"{prefix}.engram.q_weight"] = bf16_np((4, 128))
                     tensors[f"{prefix}.engram.k_weight"] = bf16_np((4, 128))
@@ -421,7 +419,7 @@ class TestDeepSeekV41Components(unittest.TestCase):
             tensors["mtp.2.markov_head.embed.weight"] = bf16_np((64, 32))
             tensors["mtp.2.markov_head.head.weight"] = bf16_np((64, 32))
 
-            save_file(tensors, str(ckpt / "model-00001-of-00001.safetensors"))
+            mx.save_safetensors(str(ckpt / "model-00001-of-00001.safetensors"), tensors)
             wmap = {k: "model-00001-of-00001.safetensors" for k in tensors}
             (ckpt / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wmap}))
 

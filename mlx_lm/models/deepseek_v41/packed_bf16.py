@@ -288,7 +288,7 @@ class PackedBF16LMHead(nn.Module):
                     self.exception_entries,
                 ],
                 template=[("BASE_EXP", int(self.exponent_base))],
-                grid=(self.local_vocab_size, m, 1),
+                grid=(self.local_vocab_size * 32, m, 1),
                 threadgroup=(32, 1, 1),
                 output_shapes=[(m, self.local_vocab_size)],
                 output_dtypes=[mx.bfloat16],
