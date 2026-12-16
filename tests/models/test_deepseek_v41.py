@@ -254,19 +254,19 @@ class TestDeepseekV41(unittest.TestCase):
                 )
             )
 
-    def test_dspark_sharded_main_proj_and_fused_mtp_kv_proj(self):
+    def test_dspark_replicated_vocab_heads_and_fused_mtp_kv_proj(self):
+        import os
         from types import SimpleNamespace
         from unittest.mock import patch
 
-        import mlx.nn as nn
-
         from mlx_lm.models.deepseek_v41 import layers as dsv41_layers
-        from mlx_lm.models.deepseek_v41.model import DSparkMTP
+        from mlx_lm.models.deepseek_v41 import model as dsv41_model_mod
+        from mlx_lm.models.deepseek_v41.packed_bf16 import PackedBF16LMHead
 
         mx.random.seed(11)
         args = deepseek_v41.ModelArgs(
             vocab_size=64,
-            hidden_size=64,
+            hidden_size=128,
             num_hidden_layers=4,
             num_attention_heads=4,
             head_dim=64,
@@ -283,39 +283,125 @@ class TestDeepseekV41(unittest.TestCase):
             index_source_layer_ids=(),
             candidate_source_layer_id=0,
             num_nextn_predict_layers=3,
+            dspark_block_size=3,
             dspark_target_layer_ids=(1, 2),
             dspark_n_routed_experts=4,
             dspark_num_experts_per_tok=2,
         )
-        mtp_full = DSparkMTP(args)
-        aux = [
-            (mx.random.normal((1, 5, 64)) * 0.25).astype(mx.bfloat16)
-            for _ in range(2)
-        ]
-        ref = mtp_full.combine_hidden_states(aux)
-        mx.eval(ref)
+        fake_group = SimpleNamespace(size=lambda: 2, rank=lambda: 1)
 
-        w = mtp_full.main_proj.weight
-        mtp0 = DSparkMTP(args, sharding_group=SimpleNamespace(size=lambda: 2, rank=lambda: 0))
-        mtp1 = DSparkMTP(args, sharding_group=SimpleNamespace(size=lambda: 2, rank=lambda: 1))
-        mtp0.main_norm.weight = mtp_full.main_norm.weight
-        mtp1.main_norm.weight = mtp_full.main_norm.weight
-        mtp0.main_proj = nn.Linear(128, 32, bias=False)
-        mtp1.main_proj = nn.Linear(128, 32, bias=False)
-        mtp0.main_proj.weight = w[:32]
-        mtp1.main_proj.weight = w[32:]
+        with patch.dict(
+            os.environ,
+            {
+                "MLX_DSV41_UNPACKED_LM_HEAD": "1",
+                "MLX_DSV41_REPLICATE_VOCAB_HEADS": "1",
+            },
+        ):
+            model_ref = deepseek_v41.Model(args)
+            head_w = (mx.random.normal((args.vocab_size, args.hidden_size)) * 0.25).astype(
+                mx.bfloat16
+            )
+            mk_embed_w = (
+                mx.random.normal((args.vocab_size, args.dspark_markov_rank)) * 0.25
+            ).astype(mx.bfloat16)
+            mk_head_w = (
+                mx.random.normal((args.vocab_size, args.dspark_markov_rank)) * 0.25
+            ).astype(mx.bfloat16)
+            mp_w = (
+                mx.random.normal((args.hidden_size, args.hidden_size * 2)) * 0.1
+            ).astype(mx.bfloat16)
 
-        x_cat = mx.concatenate(aux, axis=-1)
-        shard0 = mtp0.main_proj(x_cat)
-        shard1 = mtp1.main_proj(x_cat)
-        gathered = mx.concatenate([shard0, shard1], axis=0)
-        with patch.object(mx.distributed, "all_gather", return_value=gathered):
-            got = mtp0.combine_hidden_states(aux)
-        mx.eval(got)
-        self.assertEqual(got.shape, (1, 5, 64))
-        self.assertTrue(mx.allclose(got, ref, atol=1e-4, rtol=1e-4))
+            model_ref.lm_head.load_bf16(head_w)
+            model_ref.mtp.markov_head.embed.weight = mk_embed_w
+            model_ref.mtp.markov_head.head.weight = mk_head_w
+            model_ref.mtp.main_proj.weight = mp_w
 
-        for layer in mtp_full.layers:
+            # Constructor with tensor_group leaves lm_head unsharded when flag is enabled.
+            model_init = deepseek_v41.Model(args, tensor_group=fake_group)
+            self.assertIsInstance(model_init.lm_head, PackedBF16LMHead)
+            self.assertIsNone(model_init.lm_head.sharding_group)
+            self.assertEqual(model_init.lm_head.local_vocab_size, args.vocab_size)
+            self.assertEqual(
+                model_init.mtp.markov_head.head.weight.shape[0], args.vocab_size
+            )
+            self.assertEqual(model_init.mtp.main_proj.weight.shape[0], args.hidden_size)
+
+            # Model.shard() also keeps lm_head, markov_head.head, and main_proj unsharded.
+            model_tp = deepseek_v41.Model(args)
+            model_tp.model.embed_tokens.weight = model_ref.model.embed_tokens.weight
+            model_tp.lm_head.load_bf16(head_w)
+            model_tp.mtp.main_norm.weight = model_ref.mtp.main_norm.weight
+            model_tp.mtp.main_proj.weight = mp_w
+            model_tp.mtp.norm.weight = model_ref.mtp.norm.weight
+            model_tp.mtp.markov_head.embed.weight = mk_embed_w
+            model_tp.mtp.markov_head.head.weight = mk_head_w
+            model_tp.mtp.confidence_head.proj.weight = (
+                model_ref.mtp.confidence_head.proj.weight
+            )
+            with patch.object(
+                dsv41_model_mod, "shard_linear", side_effect=lambda mod, *_a, **_kw: mod
+            ), patch.object(dsv41_model_mod, "shard_inplace", return_value=None):
+                model_tp.shard(group=fake_group)
+
+            self.assertIsNone(model_tp.lm_head.sharding_group)
+            self.assertEqual(model_tp.lm_head.local_vocab_size, args.vocab_size)
+            self.assertEqual(
+                model_tp.mtp.markov_head.head.weight.shape[0], args.vocab_size
+            )
+            self.assertEqual(model_tp.mtp.main_proj.weight.shape[0], args.hidden_size)
+            self.assertIs(model_tp.mtp.sharding_group, fake_group)
+
+            x = (mx.random.normal((1, 2, args.hidden_size)) * 0.5).astype(mx.bfloat16)
+            ref_logits = model_ref.lm_head(x)
+            ref_greedy = model_ref.lm_head.project_greedy_tokens(x)
+            aux = [
+                (mx.random.normal((1, 2, args.hidden_size)) * 0.25).astype(mx.bfloat16)
+                for _ in range(2)
+            ]
+            ref_main = model_ref.mtp.combine_hidden_states(aux)
+
+            for m_ref_layer, m_tp_layer in zip(
+                model_ref.mtp.layers, model_tp.mtp.layers, strict=True
+            ):
+                m_ref_layer.draft_block = lambda s, p, **_kw: (s, p)
+                m_tp_layer.draft_block = lambda s, p, **_kw: (s, p)
+
+            anchor = mx.array([7], dtype=mx.int32)
+            ref_toks, ref_draft_logits, ref_conf = model_ref.mtp.draft_block(
+                model_ref, anchor, model_ref.mtp.make_cache()
+            )
+            mx.eval(ref_logits, ref_greedy, ref_main, ref_toks, ref_draft_logits, ref_conf)
+
+            with patch.object(
+                mx.distributed,
+                "all_gather",
+                side_effect=AssertionError("unexpected all_gather"),
+            ):
+                got_logits = model_tp.lm_head(x)
+                got_greedy = model_tp.lm_head.project_greedy_tokens(x)
+                got_main = model_tp.mtp.combine_hidden_states(aux)
+                got_toks, got_draft_logits, got_conf = model_tp.mtp.draft_block(
+                    model_tp, anchor, model_tp.mtp.make_cache()
+                )
+                mx.eval(
+                    got_logits,
+                    got_greedy,
+                    got_main,
+                    got_toks,
+                    got_draft_logits,
+                    got_conf,
+                )
+
+            self.assertTrue(mx.allclose(got_logits, ref_logits, atol=1e-5, rtol=1e-5))
+            self.assertTrue(mx.array_equal(got_greedy, ref_greedy))
+            self.assertTrue(mx.allclose(got_main, ref_main, atol=1e-5, rtol=1e-5))
+            self.assertTrue(mx.array_equal(got_toks, ref_toks))
+            self.assertTrue(
+                mx.allclose(got_draft_logits, ref_draft_logits, atol=1e-5, rtol=1e-5)
+            )
+            self.assertTrue(mx.allclose(got_conf, ref_conf, atol=1e-5, rtol=1e-5))
+
+        for layer in model_ref.mtp.layers:
             attn = layer.self_attn
             attn.q_a_proj = attn.q_a_proj.to_quantized(group_size=32, bits=8, mode="mxfp8")
             attn.kv_proj = attn.kv_proj.to_quantized(group_size=32, bits=8, mode="mxfp8")
@@ -328,10 +414,12 @@ class TestDeepseekV41(unittest.TestCase):
                         group_size=32, bits=8, mode="mxfp8"
                     ),
                 )
-        model_stub = SimpleNamespace(model=SimpleNamespace(layers=[]), mtp=mtp_full)
+        model_stub = SimpleNamespace(
+            model=SimpleNamespace(layers=[]), mtp=model_ref.mtp
+        )
         dsv41_layers.fuse_quantized_projections(model_stub)
-        self.assertIsNotNone(getattr(mtp_full, "_kv_proj_fused", None))
-        self.assertEqual(mtp_full._kv_proj_splits, (64, 64, 64))
+        self.assertIsNotNone(getattr(model_ref.mtp, "_kv_proj_fused", None))
+        self.assertEqual(model_ref.mtp._kv_proj_splits, (64, 64, 64))
 
 
 if __name__ == "__main__":

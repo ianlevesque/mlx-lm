@@ -9,6 +9,7 @@ import numpy as np
 
 __all__ = [
     "PackedBF16LMHead",
+    "_replicate_vocab_heads_enabled",
     "pack_bf16_weight",
     "unpack_bf16_weight",
 ]
@@ -391,6 +392,10 @@ def unpack_bf16_weight(
 
 def _unpacked_lm_head_enabled() -> bool:
     return os.environ.get("MLX_DSV41_UNPACKED_LM_HEAD", "0") == "1"
+
+
+def _replicate_vocab_heads_enabled() -> bool:
+    return os.environ.get("MLX_DSV41_REPLICATE_VOCAB_HEADS", "0") == "1"
 
 
 class PackedBF16LMHead(nn.Module):

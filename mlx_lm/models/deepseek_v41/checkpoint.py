@@ -19,7 +19,10 @@ import numpy as np
 from mlx_lm.layers.moe import QuantizedSwitchLinear, SwitchLinear
 from mlx_lm.models.deepseek_v41.engram import ResidentEngram, build_compressed_token_map
 from mlx_lm.models.deepseek_v41.layers import fuse_quantized_projections
-from mlx_lm.models.deepseek_v41.packed_bf16 import PackedBF16LMHead
+from mlx_lm.models.deepseek_v41.packed_bf16 import (
+    PackedBF16LMHead,
+    _replicate_vocab_heads_enabled,
+)
 
 __all__ = [
     "load_streaming",
@@ -723,8 +726,9 @@ def load_streaming(
         model.model.norm.weight = _read_full(pool, meta["norm.weight"])
 
         head_tm = meta["head.weight"]
+        replicate_vocab = _replicate_vocab_heads_enabled()
         if isinstance(model.lm_head, PackedBF16LMHead):
-            if world > 1 and args.vocab_size % world == 0:
+            if not replicate_vocab and world > 1 and args.vocab_size % world == 0:
                 per_v = args.vocab_size // world
                 head_arr = _to_mx(
                     _read_rows_np(pool, head_tm, rank * per_v, (rank + 1) * per_v),
@@ -734,9 +738,11 @@ def load_streaming(
             else:
                 head_arr = _read_full(pool, head_tm)
             model.lm_head.load_bf16(head_arr)
+            if replicate_vocab:
+                model.lm_head.sharding_group = None
             del head_arr
         else:
-            if world > 1 and args.vocab_size % world == 0:
+            if not replicate_vocab and world > 1 and args.vocab_size % world == 0:
                 per_v = args.vocab_size // world
                 head_arr = _to_mx(
                     _read_rows_np(pool, head_tm, rank * per_v, (rank + 1) * per_v),
@@ -827,7 +833,7 @@ def load_streaming(
             if kmh in meta:
                 consumed.add(kmh)
                 tmh = meta[kmh]
-                if world > 1 and args.vocab_size % world == 0:
+                if not replicate_vocab and world > 1 and args.vocab_size % world == 0:
                     per_v = args.vocab_size // world
                     mtp.markov_head.head = nn.Linear(
                         tmh.shape[1], per_v, bias=False
@@ -846,14 +852,13 @@ def load_streaming(
                 sm_mp = meta.get(ks_mp)
                 if sm_mp is not None:
                     consumed.add(ks_mp)
-                shard_mp = 0 if (world > 1 and args.hidden_size % world == 0) else None
                 mtp.main_proj = _load_linear_or_quant(
                     pool,
                     meta[kw_mp],
                     sm_mp,
-                    shard_dim=shard_mp,
-                    rank=rank if shard_mp is not None else 0,
-                    world=world if shard_mp is not None else 1,
+                    shard_dim=None,
+                    rank=0,
+                    world=1,
                 )
             for m_idx, m_layer in enumerate(mtp.layers):
                 consumed.update(

@@ -17,7 +17,10 @@ from mlx_lm.models.deepseek_v41.layers import (
     append,
     collapse,
 )
-from mlx_lm.models.deepseek_v41.packed_bf16 import PackedBF16LMHead
+from mlx_lm.models.deepseek_v41.packed_bf16 import (
+    PackedBF16LMHead,
+    _replicate_vocab_heads_enabled,
+)
 from mlx_lm.models.deepseek_v41.vision import (
     IMAGE_END,
     IMAGE_NEW_LINE,
@@ -209,19 +212,6 @@ class DSparkMTP(nn.Module):
 
     def combine_hidden_states(self, aux_hidden_states: list[mx.array]) -> mx.array:
         projected = self.main_proj(mx.concatenate(aux_hidden_states, axis=-1))
-        group = self.sharding_group
-        if (
-            group is not None
-            and group.size() > 1
-            and projected.shape[-1] != self.args.hidden_size
-        ):
-            world = group.size()
-            gathered = mx.distributed.all_gather(projected, group=group)
-            projected = (
-                gathered.reshape(world, *projected.shape)
-                .moveaxis(0, -2)
-                .reshape(*projected.shape[:-1], world * projected.shape[-1])
-            )
         return self.main_norm(projected)
 
     def make_cache(self) -> list[LayerCache]:
@@ -288,7 +278,10 @@ class DSparkMTP(nn.Module):
             group is not None
             and group.size() > 1
             and isinstance(target_model.lm_head, PackedBF16LMHead)
-            and self.markov_head.head.weight.shape[0] == target_model.lm_head.local_vocab_size
+            and target_model.lm_head.sharding_group is not None
+            and target_model.lm_head.local_vocab_size < self.args.vocab_size
+            and self.markov_head.head.weight.shape[0]
+            == target_model.lm_head.local_vocab_size
         )
         prev = anchor_ids.astype(mx.int32)
         out_toks: list[mx.array] = []
@@ -613,7 +606,9 @@ class Model(nn.Module):
             self.lm_head: nn.Module = PackedBF16LMHead(
                 config.hidden_size, config.vocab_size
             )
-            self.lm_head.sharding_group = tensor_group
+            self.lm_head.sharding_group = (
+                None if _replicate_vocab_heads_enabled() else tensor_group
+            )
         else:
             self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         if config.has_vision and config.vision_config is not None:
@@ -759,40 +754,38 @@ class Model(nn.Module):
                 shard_inplace(mlp.up_proj, "all-to-sharded", group=group)
                 shard_inplace(mlp.down_proj, "sharded-to-all", group=group)
 
+        replicate_vocab = _replicate_vocab_heads_enabled()
         if isinstance(self.lm_head, PackedBF16LMHead):
-            local_v = self.lm_head.vocab_size // size
-            if (
-                self.lm_head.vocab_size % size == 0
-                and self.lm_head.weight.shape[0] == self.lm_head.vocab_size
-            ):
-                start, end = rank * local_v, (rank + 1) * local_v
-                self.lm_head.weight = self.lm_head.weight[start:end]
-                if self.lm_head.weight.dtype == mx.uint8:
-                    base_off = int(self.lm_head.row_offsets[start].item())
-                    end_off = int(self.lm_head.row_offsets[end].item())
-                    self.lm_head.row_offsets = (
-                        self.lm_head.row_offsets[start : end + 1] - base_off
-                    )
-                    self.lm_head.exception_entries = (
-                        self.lm_head.exception_entries[base_off:end_off]
-                        if end_off > base_off
-                        else mx.zeros((1,), dtype=mx.int32)
-                    )
-                self.lm_head.local_vocab_size = local_v
-            self.lm_head.sharding_group = group
+            if replicate_vocab:
+                self.lm_head.sharding_group = None
+            else:
+                local_v = self.lm_head.vocab_size // size
+                if (
+                    self.lm_head.vocab_size % size == 0
+                    and self.lm_head.weight.shape[0] == self.lm_head.vocab_size
+                ):
+                    start, end = rank * local_v, (rank + 1) * local_v
+                    self.lm_head.weight = self.lm_head.weight[start:end]
+                    if self.lm_head.weight.dtype == mx.uint8:
+                        base_off = int(self.lm_head.row_offsets[start].item())
+                        end_off = int(self.lm_head.row_offsets[end].item())
+                        self.lm_head.row_offsets = (
+                            self.lm_head.row_offsets[start : end + 1] - base_off
+                        )
+                        self.lm_head.exception_entries = (
+                            self.lm_head.exception_entries[base_off:end_off]
+                            if end_off > base_off
+                            else mx.zeros((1,), dtype=mx.int32)
+                        )
+                    self.lm_head.local_vocab_size = local_v
+                self.lm_head.sharding_group = group
             self.lm_head.refresh_exception_flag()
-        else:
+        elif not replicate_vocab:
             self.lm_head = shard_linear(self.lm_head, "all-to-sharded", group=group)
         if hasattr(self, "mtp"):
             if (
-                self.args.hidden_size % size == 0
-                and self.mtp.main_proj.weight.shape[0] == self.args.hidden_size
-            ):
-                self.mtp.main_proj = shard_linear(
-                    self.mtp.main_proj, "all-to-sharded", group=group
-                )
-            if (
-                isinstance(self.lm_head, PackedBF16LMHead)
+                not replicate_vocab
+                and isinstance(self.lm_head, PackedBF16LMHead)
                 and self.lm_head.local_vocab_size * size == self.args.vocab_size
                 and self.mtp.markov_head.head.weight.shape[0] == self.args.vocab_size
             ):
