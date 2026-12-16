@@ -429,7 +429,7 @@ class PackedBF16LMHead(nn.Module):
         if (
             _decode_gemv_kernel is not None
             and mx.default_device() == mx.gpu
-            and m <= 24
+            and m <= 32
             and self.hidden_size % GROUP == 0
         ):
             tgs_x = (self.local_vocab_size + 7) // 8
@@ -448,7 +448,16 @@ class PackedBF16LMHead(nn.Module):
                     output_dtypes=[mx.bfloat16],
                 )
             else:
-                bm = 4 if m <= 4 else 8
+                if m <= 4:
+                    bm = 4
+                elif m <= 8:
+                    bm = 8
+                elif m <= 16:
+                    bm = 16
+                elif m <= 24:
+                    bm = 24
+                else:
+                    bm = 32
                 tgs_y = (m + bm - 1) // bm
                 (logits,) = _decode_tiled_kernel(
                     inputs=[
@@ -489,6 +498,63 @@ class PackedBF16LMHead(nn.Module):
             )
             parts.append(x_flat @ w_chunk.T)
         return mx.concatenate(parts, axis=-1)
+
+    def project_greedy_tokens(self, x: mx.array) -> mx.array:
+        """Compute greedy argmax token IDs without gathering full vocab logits."""
+        shape = x.shape[:-1]
+        x_flat = x.reshape(-1, self.hidden_size)
+        m = x_flat.shape[0]
+        if m == 0:
+            return mx.zeros(shape, dtype=mx.int32)
+        local_logits = self._project_local(x_flat)
+        group = self.sharding_group
+        if group is None or group.size() <= 1:
+            valid = min(self.local_vocab_size, self.vocab_size)
+            active = (
+                local_logits
+                if valid == self.local_vocab_size
+                else local_logits[:, :valid]
+            )
+            return mx.argmax(active, axis=-1).astype(mx.int32).reshape(*shape)
+
+        world = group.size()
+        rank = group.rank()
+        offset = rank * self.local_vocab_size
+        valid = max(0, min(self.local_vocab_size, self.vocab_size - offset))
+        if valid == 0:
+            local_max_f32 = mx.full((m,), -float("inf"), dtype=mx.float32)
+            global_idx = mx.full((m,), offset, dtype=mx.int32)
+        else:
+            active = (
+                local_logits
+                if valid == self.local_vocab_size
+                else local_logits[:, :valid]
+            )
+            local_idx = mx.argmax(active, axis=-1).astype(mx.int32)
+            local_max = mx.take_along_axis(
+                active, local_idx[:, None], axis=-1
+            ).squeeze(-1)
+            local_max_f32 = local_max.astype(mx.float32)
+            global_idx = local_idx + mx.array(offset, dtype=mx.int32)
+
+        # Gather just 8 bytes/token: [float32 max score bits, int32 global token ID].
+        pair = mx.stack([local_max_f32.view(mx.int32), global_idx], axis=-1)
+        gathered = mx.distributed.all_gather(pair, group=group).reshape(world, m, 2)
+        scores = gathered[:, :, 0].view(mx.float32)
+        gidx = gathered[:, :, 1]
+        winner = _resolve_gathered_greedy_winners(scores, gidx, self.vocab_size)
+        return winner.reshape(*shape)
+
+
+def _resolve_gathered_greedy_winners(
+    scores: mx.array, gidx: mx.array, vocab_size: int
+) -> mx.array:
+    """Resolve global argmax from per-rank ``(score, global_id)`` with lowest-ID tie-break."""
+    max_score = mx.max(scores, axis=0, keepdims=True)
+    is_max = scores == max_score
+    sentinel = vocab_size + 1
+    winner = mx.min(mx.where(is_max, gidx, sentinel), axis=0).astype(mx.int32)
+    return mx.where(winner <= vocab_size, winner, gidx[0])
 
     def __call__(self, x: mx.array) -> mx.array:
         shape = x.shape[:-1]

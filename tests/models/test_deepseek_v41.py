@@ -67,6 +67,80 @@ class TestDeepseekV41(unittest.TestCase):
             mx.allclose(mx.concatenate(steps, axis=1), full, rtol=1e-4, atol=1e-4)
         )
 
+    def test_packed_bf16_lm_head_tiled_and_greedy(self):
+        from mlx_lm.models.deepseek_v41.packed_bf16 import (
+            PackedBF16LMHead,
+            _resolve_gathered_greedy_winners,
+        )
+
+        mx.random.seed(1)
+        hidden_size, vocab_size = 256, 35
+        weight = (mx.random.normal((vocab_size, hidden_size)) * 0.25).astype(
+            mx.bfloat16
+        )
+        # Duplicate row 2 onto row 19 to verify deterministic lowest-index tie-break.
+        rows = [weight[i] for i in range(vocab_size)]
+        rows[19] = weight[2]
+        weight = mx.stack(rows, axis=0)
+
+        head = PackedBF16LMHead(hidden_size, vocab_size)
+        head.load_bf16(weight)
+
+        for m in (1, 2, 5, 12, 17, 24, 32, 37):
+            with self.subTest(m=m):
+                x = (mx.random.normal((m, hidden_size)) * 0.5).astype(mx.bfloat16)
+                logits = head(x)
+                ref = x @ weight.T
+                self.assertTrue(mx.allclose(logits, ref, atol=1e-3, rtol=1e-3))
+                greedy = head.project_greedy_tokens(x)
+                self.assertEqual(greedy.shape, (m,))
+                self.assertEqual(greedy.dtype, mx.int32)
+                self.assertTrue(
+                    mx.array_equal(greedy, mx.argmax(ref, axis=-1).astype(mx.int32))
+                )
+
+        # Simulate TP=2 gathered score/id reduction including negative tie & higher rank 1.
+        scores = mx.array([[-1.5, 2.0, -3.0], [-1.5, 2.0, -2.0]], dtype=mx.float32)
+        gidx = mx.array([[4, 17, 1], [22, 30, 19]], dtype=mx.int32)
+        winners = _resolve_gathered_greedy_winners(scores, gidx, vocab_size=35)
+        self.assertEqual(winners.tolist(), [4, 17, 19])
+
+    def test_switch_glu_and_switch_mlp_sort_threshold(self):
+        from unittest.mock import patch
+
+        from mlx_lm.layers.moe import QuantizedSwitchLinear, SwitchGLU, SwitchMLP, _metal_nax_available
+        from mlx_lm.layers.common import SwiGLU
+
+        _metal_nax_available.cache_clear()
+        with patch.object(mx.metal, "is_available", return_value=True), patch.object(
+            mx.metal, "device_info", return_value={"architecture": "applegpu_g17g"}
+        ):
+            self.assertTrue(_metal_nax_available())
+        _metal_nax_available.cache_clear()
+        with patch.object(mx.metal, "is_available", return_value=True), patch.object(
+            mx.metal, "device_info", return_value={"architecture": "applegpu_g16p"}
+        ):
+            self.assertFalse(_metal_nax_available())
+        _metal_nax_available.cache_clear()
+
+        mx.random.seed(2)
+        glu = SwitchGLU(32, 32, num_experts=16, activation=SwiGLU())
+        for proj_name in ("gate_proj", "up_proj", "down_proj"):
+            proj = getattr(glu, proj_name)
+            setattr(glu, proj_name, proj.to_quantized(group_size=32, bits=4, mode="mxfp4"))
+        mlp = SwitchMLP(32, 32, num_experts=16)
+        mlp.fc1 = mlp.fc1.to_quantized(group_size=32, bits=4, mode="mxfp4")
+        mlp.fc2 = mlp.fc2.to_quantized(group_size=32, bits=4, mode="mxfp4")
+        self.assertIsInstance(mlp.fc1, QuantizedSwitchLinear)
+
+        x = mx.random.normal((18, 32)).astype(mx.bfloat16)
+        idx = mx.random.randint(0, 16, (18, 4))  # 72 pairs >= 64
+        with patch("mlx_lm.layers.moe._metal_nax_available", return_value=True):
+            y_glu = glu(x, idx)
+            y_mlp = mlp(x, idx)
+        self.assertEqual(y_glu.shape, (18, 4, 32))
+        self.assertEqual(y_mlp.shape, (18, 4, 32))
+
 
 if __name__ == "__main__":
     unittest.main()

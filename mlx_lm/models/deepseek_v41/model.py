@@ -308,22 +308,30 @@ class DSparkMTP(nn.Module):
                     logits_steps.append(step_full[:, None, :])
                     prev = mx.argmax(step_full, axis=-1).astype(mx.int32)
                 else:
-                    local_idx = mx.argmax(step_local, axis=-1).astype(mx.int32)
-                    local_max = mx.take_along_axis(
-                        step_local, local_idx[:, None], axis=-1
-                    ).squeeze(-1)
-                    pair = mx.stack(
-                        [local_max.view(mx.int32), local_idx + rank * local_v], axis=-1
-                    )
+                    offset = rank * local_v
+                    valid = max(0, min(local_v, self.args.vocab_size - offset))
+                    if valid == 0:
+                        local_max = mx.full((batch,), -float("inf"), dtype=mx.float32)
+                        global_idx = mx.full((batch,), offset, dtype=mx.int32)
+                    else:
+                        active = step_local if valid == local_v else step_local[:, :valid]
+                        local_idx = mx.argmax(active, axis=-1).astype(mx.int32)
+                        local_max = mx.take_along_axis(
+                            active, local_idx[:, None], axis=-1
+                        ).squeeze(-1)
+                        global_idx = local_idx + offset
+                    pair = mx.stack([local_max.view(mx.int32), global_idx], axis=-1)
                     gathered = mx.distributed.all_gather(pair, group=group).reshape(
                         world, batch, 2
                     )
                     scores = gathered[:, :, 0].view(mx.float32)
                     ids_all = gathered[:, :, 1]
-                    best_rank = mx.argmax(scores, axis=0)
-                    prev = mx.take_along_axis(
-                        ids_all, best_rank[None, :], axis=0
-                    )[0].astype(mx.int32)
+                    max_score = mx.max(scores, axis=0, keepdims=True)
+                    sentinel = self.args.vocab_size + 1
+                    winner = mx.min(
+                        mx.where(scores == max_score, ids_all, sentinel), axis=0
+                    ).astype(mx.int32)
+                    prev = mx.where(winner <= self.args.vocab_size, winner, ids_all[0])
                 out_toks.append(prev[:, None])
         else:
             base_logits = target_model.lm_head(hidden).astype(mx.float32)
@@ -761,8 +769,14 @@ class Model(nn.Module):
         else:
             self.lm_head = shard_linear(self.lm_head, "all-to-sharded", group=group)
         if hasattr(self, "mtp"):
-            # Keep markov_head.head replicated across TP ranks so DSpark runs one
-            # batched LM-head all_gather followed by local on-GPU Markov steps.
+            if (
+                isinstance(self.lm_head, PackedBF16LMHead)
+                and self.lm_head.local_vocab_size * size == self.args.vocab_size
+                and self.mtp.markov_head.head.weight.shape[0] == self.args.vocab_size
+            ):
+                self.mtp.markov_head.head = shard_linear(
+                    self.mtp.markov_head.head, "all-to-sharded", group=group
+                )
             self.mtp.sharding_group = group
         self._is_tp_sharded = True
 
