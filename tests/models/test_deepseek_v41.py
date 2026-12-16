@@ -135,13 +135,13 @@ class TestDeepseekV41(unittest.TestCase):
         mlp.fc2 = mlp.fc2.to_quantized(group_size=32, bits=4, mode="mxfp4")
         self.assertIsInstance(mlp.fc1, QuantizedSwitchLinear)
 
-        x = mx.random.normal((18, 32)).astype(mx.bfloat16)
-        idx = mx.random.randint(0, 16, (18, 4))  # 72 pairs >= 64
+        x = mx.random.normal((48, 32)).astype(mx.bfloat16)
+        idx = mx.random.randint(0, 16, (48, 4))  # 192 pairs >= 192
         with patch("mlx_lm.layers.moe._metal_nax_available", return_value=True):
             y_glu = glu(x, idx)
             y_mlp = mlp(x, idx)
-        self.assertEqual(y_glu.shape, (18, 4, 32))
-        self.assertEqual(y_mlp.shape, (18, 4, 32))
+        self.assertEqual(y_glu.shape, (48, 4, 32))
+        self.assertEqual(y_mlp.shape, (48, 4, 32))
 
 
 if __name__ == "__main__":

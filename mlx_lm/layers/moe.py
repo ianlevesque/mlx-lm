@@ -241,7 +241,7 @@ class SwitchGLU(nn.Module):
         indices = mx.stop_gradient(indices)
         use_nax_moe = _metal_nax_available() and mx.default_device() == mx.gpu
         if isinstance(self.up_proj, QuantizedSwitchLinear):
-            sort_thresh = 64 if use_nax_moe else max(64, 4 * self.up_proj.num_experts)
+            sort_thresh = 192 if use_nax_moe else max(64, 4 * self.up_proj.num_experts)
             do_sort = indices.size >= sort_thresh
         else:
             do_sort = indices.size >= 64
@@ -295,7 +295,7 @@ class SwitchMLP(nn.Module):
         indices = mx.stop_gradient(indices)
         use_nax_moe = _metal_nax_available() and mx.default_device() == mx.gpu
         if isinstance(self.fc1, QuantizedSwitchLinear):
-            sort_thresh = 64 if use_nax_moe else max(64, 4 * self.fc1.num_experts)
+            sort_thresh = 192 if use_nax_moe else max(64, 4 * self.fc1.num_experts)
             do_sort = indices.size >= sort_thresh
         else:
             do_sort = indices.size >= 64
