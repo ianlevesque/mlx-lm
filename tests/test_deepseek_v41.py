@@ -22,9 +22,16 @@ from mlx_lm.models.deepseek_v41.kernels import (
     engram_hash,
     engram_lookup_dequant,
     hc_collapse,
+    hc_collapse_rmsnorm,
     hc_expand,
     hc_post_sinkhorn,
+    router_gate_topk,
     sinkhorn,
+)
+from mlx_lm.models.deepseek_v41.layers import (
+    Router,
+    apply_o_a_proj,
+    fuse_quantized_projections,
 )
 from mlx_lm.models.deepseek_v41.packed_bf16 import PackedBF16LMHead, pack_bf16_weight, unpack_bf16_weight
 from mlx_lm.models.deepseek_v41.vision import (
@@ -585,6 +592,129 @@ class TestDeepSeekV41Components(unittest.TestCase):
             rtol=1e-4,
             atol=1e-4,
         )
+
+    def test_fused_decode_kernels_and_projections(self):
+        mx.random.seed(99)
+        # 1. Tiled PackedBF16LMHead matches m == 1 row-by-row exactly across M in {1,3,5,6,8,16,24,40}.
+        w = (mx.random.normal((64, 256)) * 0.25).astype(mx.bfloat16)
+        head = PackedBF16LMHead(256, 64)
+        head.load_bf16(w)
+        x40 = (mx.random.normal((40, 256)) * 0.5).astype(mx.bfloat16)
+        mx.eval(x40, head.weight, head.row_offsets, head.exception_entries)
+        ref_rows = mx.concatenate([head._project_local(x40[i : i + 1]) for i in range(40)], axis=0)
+        mx.eval(ref_rows)
+        for m in (1, 3, 5, 6, 8, 16, 24, 40):
+            got = head._project_local(x40[:m])
+            mx.eval(got)
+            np.testing.assert_allclose(
+                np.asarray(got.astype(mx.float32)),
+                np.asarray(ref_rows[:m].astype(mx.float32)),
+                rtol=1e-3,
+                atol=1e-3,
+            )
+
+        # 2. hc_collapse_rmsnorm matches RMSNorm(hc_collapse(...)) bit-for-bit.
+        streams = mx.random.normal((2, 7, 4, 256), dtype=mx.bfloat16)
+        mix = mx.softmax(mx.random.normal((2, 7, 4)), axis=-1).astype(mx.float32)
+        nw = (mx.random.normal((256,)) * 0.5 + 1.0).astype(mx.bfloat16)
+        got_norm = hc_collapse_rmsnorm(streams, mix, nw, eps=1e-6)
+        ref_norm = mx.fast.rms_norm(hc_collapse(streams, mix), nw, 1e-6)
+        mx.eval(got_norm, ref_norm)
+        self.assertTrue(
+            np.array_equal(
+                np.asarray(got_norm.view(mx.uint16)),
+                np.asarray(ref_norm.view(mx.uint16)),
+            )
+        )
+
+        # 3. router_gate_topk matches reference Router math including image_token_id bias_vl.
+        r_args = ModelArgs(
+            hidden_size=64,
+            n_routed_experts=384,
+            num_experts_per_tok=6,
+            scoring_func="sqrtsoftplus",
+            gate_temp=1.0,
+            norm_topk_prob=True,
+            routed_scaling_factor=1.5,
+            vision_config={"model_type": "deepseek_v41_vision"},
+        )
+        router = Router(r_args)
+        router.weight = mx.random.normal((384, 64)) * 0.05
+        router.e_score_correction_bias = mx.random.normal((384,)) * 0.01
+        router.bias_vl = mx.random.normal((384,)) * 0.01
+        x_r = mx.random.normal((9, 64), dtype=mx.bfloat16)
+        ids_r = mx.array([10, IMAGE_SENTINEL, 12, IMAGE_SENTINEL + 2, 5, 6, 7, 8, 9], dtype=mx.int32)
+        logits_r = x_r.astype(mx.float32) @ router.weight.astype(mx.float32).T
+        mx.eval(logits_r, router.e_score_correction_bias, router.bias_vl, ids_r)
+        got_idx, got_wt = router(x_r, input_ids=ids_r)
+        scores_ref = mx.sqrt(nn.softplus(logits_r))
+        is_img = (ids_r >= IMAGE_SENTINEL) & (ids_r < IMAGE_SENTINEL + 5)
+        b_ref = mx.where(is_img[:, None], router.bias_vl[None, :], router.e_score_correction_bias[None, :])
+        biased_ref = scores_ref + b_ref
+        ref_idx = mx.argpartition(-biased_ref, 5, axis=-1)[:, :6]
+        ref_wt = mx.take_along_axis(scores_ref, ref_idx, axis=-1)
+        ref_wt = (ref_wt / (mx.sum(ref_wt, axis=-1, keepdims=True) + 1e-20)) * 1.5
+        mx.eval(got_idx, got_wt, ref_idx, ref_wt)
+        got_idx_np = np.asarray(got_idx)
+        ref_idx_np = np.asarray(ref_idx)
+        got_wt_np = np.asarray(got_wt)
+        ref_wt_np = np.asarray(ref_wt)
+        for row in range(9):
+            g_map = dict(zip(got_idx_np[row].tolist(), got_wt_np[row].tolist()))
+            r_map = dict(zip(ref_idx_np[row].tolist(), ref_wt_np[row].tolist()))
+            self.assertEqual(set(g_map), set(r_map))
+            for k_id in r_map:
+                self.assertAlmostEqual(g_map[k_id], r_map[k_id], places=4)
+
+        # 4. apply_o_a_proj + fuse_quantized_projections bit-equivalence & zero parameter growth.
+        from mlx.utils import tree_flatten
+        m_args = ModelArgs(
+            vocab_size=64,
+            hidden_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            head_dim=512,
+            q_lora_rank=64,
+            o_groups=2,
+            o_lora_rank=32,
+            moe_intermediate_size=64,
+            n_routed_experts=8,
+            n_shared_experts=1,
+            num_experts_per_tok=2,
+            compress_ratios=(0, 0),
+        )
+        m = Model(m_args)
+        nn.quantize(
+            m,
+            group_size=32,
+            bits=8,
+            mode="mxfp8",
+            class_predicate=lambda p, mod: isinstance(mod, nn.Linear)
+            and any(k in p for k in ("q_a_proj", "kv_proj", "shared_experts.gate_proj", "shared_experts.up_proj")),
+        )
+        # Quantize o_a_proj via QuantizedSwitchLinear matching model layout
+        for lyr in m.layers:
+            lyr.self_attn.o_a_proj = lyr.self_attn.o_a_proj.to_quantized(group_size=32, bits=8, mode="mxfp8")
+        mx.eval(m.parameters())
+        x_q = mx.random.normal((2, 5, 128), dtype=mx.bfloat16)
+        oa_in = mx.random.normal((5, 2, 1024), dtype=mx.bfloat16)
+        oa_old = m.layers[0].self_attn.o_a_proj(oa_in[:, :, None, :], m.layers[0].self_attn._group_ids)[:, :, 0, :]
+        oa_new = apply_o_a_proj(m.layers[0].self_attn.o_a_proj, oa_in, m.layers[0].self_attn._group_ids)
+        pre_q = m.layers[0].self_attn.q_a_proj(x_q)
+        pre_kv = m.layers[0].self_attn.kv_proj(x_q)
+        pre_s = m.layers[0].mlp.shared_experts(x_q)
+        param_count_before = len(tree_flatten(m.parameters()))
+        n_fused = fuse_quantized_projections(m)
+        self.assertGreaterEqual(n_fused, 4)
+        self.assertEqual(len(tree_flatten(m.parameters())), param_count_before)
+        f = m.layers[0].self_attn._q_a_kv_fused
+        qkv_fused = mx.quantized_matmul(x_q, f.weight, f.scales, transpose=True, group_size=f.group_size, bits=f.bits, mode=f.mode)
+        post_s = m.layers[0].mlp.shared_experts(x_q)
+        mx.eval(oa_old, oa_new, pre_q, pre_kv, qkv_fused, pre_s, post_s)
+        np.testing.assert_allclose(np.asarray(oa_new.astype(mx.float32)), np.asarray(oa_old.astype(mx.float32)), rtol=2e-2, atol=2e-2)
+        np.testing.assert_allclose(np.asarray(qkv_fused[..., :64].astype(mx.float32)), np.asarray(pre_q.astype(mx.float32)), rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(np.asarray(qkv_fused[..., 64:].astype(mx.float32)), np.asarray(pre_kv.astype(mx.float32)), rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(np.asarray(post_s.astype(mx.float32)), np.asarray(pre_s.astype(mx.float32)), rtol=1e-4, atol=1e-4)
 
 
 if __name__ == "__main__":

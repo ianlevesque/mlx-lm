@@ -210,10 +210,14 @@ class SwitchGLU(nn.Module):
     def __call__(self, x, indices) -> mx.array:
         x = mx.expand_dims(x, (-2, -3))
 
-        # When we have many tokens, then sort them to make sure that the access
-        # of different experts is in order.
+        # Sort tokens by expert only once average expert multiplicity warrants it:
+        # GatherQMM::eval_gpu falls back to unsorted gather_qmv when B / E < 4,
+        # so sorting earlier adds pure argsort + scatter overhead.
         indices = mx.stop_gradient(indices)
-        do_sort = indices.size >= 64
+        if isinstance(self.up_proj, QuantizedSwitchLinear):
+            do_sort = indices.size >= max(64, 4 * self.up_proj.num_experts)
+        else:
+            do_sort = indices.size >= 64
         idx = indices
         inv_order = None
         if do_sort:
@@ -258,10 +262,14 @@ class SwitchMLP(nn.Module):
     def __call__(self, x, indices) -> mx.array:
         x = mx.expand_dims(x, (-2, -3))
 
-        # When we have many tokens, then sort them to make sure that the access
-        # of different experts is in order.
+        # Sort tokens by expert only once average expert multiplicity warrants it:
+        # GatherQMM::eval_gpu falls back to unsorted gather_qmv when B / E < 4,
+        # so sorting earlier adds pure argsort + scatter overhead.
         indices = mx.stop_gradient(indices)
-        do_sort = indices.size >= 64
+        if isinstance(self.up_proj, QuantizedSwitchLinear):
+            do_sort = indices.size >= max(64, 4 * self.up_proj.num_experts)
+        else:
+            do_sort = indices.size >= 64
         idx = indices
         inv_order = None
         if do_sort:

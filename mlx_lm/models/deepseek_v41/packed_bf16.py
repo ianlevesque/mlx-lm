@@ -173,7 +173,106 @@ def _make_unpack_exc_kernel():
     )
 
 
+def _make_decode_tiled_kernel():
+    if not mx.metal.is_available():
+        return None
+    # Multi-row tiled 12-bit BF16 GEMV: reads each row's weight + exponent bytes
+    # once and accumulates into BM batch registers, cutting LM-head memory traffic
+    # by BMx during speculative verify & batched decode (2 <= M <= 16).
+    source = """
+        uint tid = thread_position_in_threadgroup.x;
+        uint lane = tid & 31u;
+        uint sg = tid >> 5;
+        uint row = threadgroup_position_in_grid.x * 8u + sg;
+        uint tile_m = threadgroup_position_in_grid.y;
+        uint base_b = tile_m * uint(BM);
+        uint M = uint(x_shape[0]);
+        uint rows = uint(values_shape[0]);
+        uint row_bytes = uint(values_shape[1]);
+        uint K = (row_bytes * 2u) / 3u;
+        uint groups = K / 128u;
+        const device uint8_t* vals = values + size_t(row) * size_t(row_bytes);
+        const device uint8_t* codes = vals + K;
+
+        threadgroup float shared_x[BM][128];
+        float acc[BM];
+        for (uint r = 0u; r < uint(BM); r++) {
+            acc[r] = 0.0f;
+        }
+        uint b = uint(BASE_EXP);
+        bool row_valid = (row < rows);
+        uint col_tid = tid & 127u;
+        for (uint g = 0u; g < groups; g++) {
+            for (uint r = tid >> 7; r < uint(BM); r += 2u) {
+                uint bi = base_b + r;
+                shared_x[r][col_tid] = (bi < M)
+                    ? float(x[size_t(bi) * size_t(K) + g * 128u + col_tid])
+                    : 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (row_valid) {
+                uint base_col = g * 128u;
+                const device uint8_t* cptr = codes + g * 64u;
+                for (uint j = lane; j < 64u; j += 32u) {
+                    uint8_t cbyte = cptr[j];
+                    uint code0 = cbyte & 0xFu;
+                    uint code1 = cbyte >> 4;
+
+                    uint col0 = base_col + j;
+                    uint8_t low0 = vals[col0];
+                    uint exp0 = (code0 == 0u) ? 0u : (code0 + b - 1u);
+                    uint16_t bits0 = uint16_t(((uint(low0) & 0x80u) << 8) | (exp0 << 7) | (uint(low0) & 0x7Fu));
+                    float w0 = float(as_type<bfloat16_t>(bits0));
+
+                    uint col1 = base_col + 64u + j;
+                    uint8_t low1 = vals[col1];
+                    uint exp1 = (code1 == 0u) ? 0u : (code1 + b - 1u);
+                    uint16_t bits1 = uint16_t(((uint(low1) & 0x80u) << 8) | (exp1 << 7) | (uint(low1) & 0x7Fu));
+                    float w1 = float(as_type<bfloat16_t>(bits1));
+
+                    for (uint r = 0u; r < uint(BM); r++) {
+                        acc[r] = fma(w0, shared_x[r][j], acc[r]);
+                        acc[r] = fma(w1, shared_x[r][64u + j], acc[r]);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (!row_valid) {
+            return;
+        }
+        int exc_lo = row_offsets[row];
+        int exc_hi = row_offsets[row + 1u];
+        for (int e = exc_lo + int(lane); e < exc_hi; e += 32) {
+            uint entry = uint(exception_entries[e]);
+            uint col = entry >> 16;
+            uint16_t bits = uint16_t(entry & 0xFFFFu);
+            float w_exc = float(as_type<bfloat16_t>(bits));
+            for (uint r = 0u; r < uint(BM); r++) {
+                uint bi = base_b + r;
+                if (bi < M) {
+                    acc[r] += w_exc * float(x[size_t(bi) * size_t(K) + col]);
+                }
+            }
+        }
+        for (uint r = 0u; r < uint(BM); r++) {
+            float total = simd_sum(acc[r]);
+            uint bi = base_b + r;
+            if (lane == 0u && bi < M) {
+                out[size_t(bi) * size_t(rows) + size_t(row)] = bfloat16_t(total);
+            }
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="deepseek_v41_packed_bf16_gemm_tiled",
+        input_names=["x", "values", "row_offsets", "exception_entries"],
+        output_names=["out"],
+        source=source,
+    )
+
+
 _decode_gemv_kernel = _make_decode_gemv_kernel()
+_decode_tiled_kernel = _make_decode_tiled_kernel()
 _unpack_kernel = _make_unpack_kernel()
 _unpack_exc_kernel = _make_unpack_exc_kernel()
 
@@ -330,23 +429,40 @@ class PackedBF16LMHead(nn.Module):
         if (
             _decode_gemv_kernel is not None
             and mx.default_device() == mx.gpu
-            and m <= 16
+            and m <= 24
             and self.hidden_size % GROUP == 0
         ):
             tgs_x = (self.local_vocab_size + 7) // 8
-            (logits,) = _decode_gemv_kernel(
-                inputs=[
-                    mx.contiguous(x_flat.astype(mx.bfloat16)),
-                    self.weight,
-                    self.row_offsets,
-                    self.exception_entries,
-                ],
-                template=[("BASE_EXP", int(self.exponent_base))],
-                grid=(tgs_x * 256, m, 1),
-                threadgroup=(256, 1, 1),
-                output_shapes=[(m, self.local_vocab_size)],
-                output_dtypes=[mx.bfloat16],
-            )
+            if m == 1 or _decode_tiled_kernel is None:
+                (logits,) = _decode_gemv_kernel(
+                    inputs=[
+                        mx.contiguous(x_flat.astype(mx.bfloat16)),
+                        self.weight,
+                        self.row_offsets,
+                        self.exception_entries,
+                    ],
+                    template=[("BASE_EXP", int(self.exponent_base))],
+                    grid=(tgs_x * 256, m, 1),
+                    threadgroup=(256, 1, 1),
+                    output_shapes=[(m, self.local_vocab_size)],
+                    output_dtypes=[mx.bfloat16],
+                )
+            else:
+                bm = 4 if m <= 4 else 8
+                tgs_y = (m + bm - 1) // bm
+                (logits,) = _decode_tiled_kernel(
+                    inputs=[
+                        mx.contiguous(x_flat.astype(mx.bfloat16)),
+                        self.weight,
+                        self.row_offsets,
+                        self.exception_entries,
+                    ],
+                    template=[("BASE_EXP", int(self.exponent_base)), ("BM", bm)],
+                    grid=(tgs_x * 256, tgs_y, 1),
+                    threadgroup=(256, 1, 1),
+                    output_shapes=[(m, self.local_vocab_size)],
+                    output_dtypes=[mx.bfloat16],
+                )
             return logits.astype(x_flat.dtype)
 
         # Prefill: unpack in bounded row chunks on GPU without CPU synchronization.

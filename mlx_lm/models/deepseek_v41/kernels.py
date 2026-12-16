@@ -13,8 +13,10 @@ __all__ = [
     "engram_hash",
     "engram_lookup_dequant",
     "hc_collapse",
+    "hc_collapse_rmsnorm",
     "hc_expand",
     "hc_post_sinkhorn",
+    "router_gate_topk",
     "sinkhorn",
 ]
 
@@ -406,6 +408,155 @@ if mx.metal.is_available():
 _engram_hash_kernel = _make_engram_hash_kernel()
 _engram_lookup_kernel = _make_engram_lookup_kernel()
 _engram_gate_kernel = _make_engram_gate_kernel()
+_hc_collapse_rmsnorm_kernel = None
+_router_gate_topk_kernel = None
+if mx.metal.is_available():
+    _hc_collapse_rmsnorm_kernel = mx.fast.metal_kernel(
+        name="deepseek_v41_hc_collapse_rmsnorm",
+        input_names=["streams", "mix", "weight", "eps_arr"],
+        output_names=["out"],
+        source="""
+        uint lx = thread_position_in_threadgroup.x;
+        uint n = threadgroup_position_in_grid.y;
+        uint N = uint(streams_shape[0]);
+        uint H = uint(streams_shape[2]);
+        if (n >= N) {
+            return;
+        }
+        size_t s_base = size_t(n) * size_t(HC) * size_t(H);
+        size_t m_base = size_t(n) * size_t(HC);
+        float mw[HC];
+        for (uint h = 0u; h < uint(HC); h++) {
+            mw[h] = mix[m_base + h];
+        }
+        T c_loc[PER_T];
+        float sq = 0.0f;
+        uint idx = 0u;
+        for (uint d = lx; d < H; d += 256u) {
+            float acc = 0.0f;
+            for (uint h = 0u; h < uint(HC); h++) {
+                acc = fma(mw[h], float(streams[s_base + size_t(h) * size_t(H) + size_t(d)]), acc);
+            }
+            T c_val = T(acc);
+            c_loc[idx++] = c_val;
+            float cf = float(c_val);
+            sq = fma(cf, cf, sq);
+        }
+        sq = simd_sum(sq);
+        threadgroup float sh[8];
+        threadgroup float tg_inv_rms;
+        uint simd_id = lx >> 5;
+        uint lane = lx & 31u;
+        if (lane == 0u) {
+            sh[simd_id] = sq;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lx == 0u) {
+            float total = 0.0f;
+            for (uint s = 0u; s < 8u; s++) {
+                total += sh[s];
+            }
+            tg_inv_rms = metal::precise::rsqrt(total / float(H) + eps_arr[0]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv_rms = tg_inv_rms;
+        idx = 0u;
+        size_t o_base = size_t(n) * size_t(H);
+        for (uint d = lx; d < H; d += 256u) {
+            T normed = T(float(c_loc[idx++]) * inv_rms);
+            out[o_base + size_t(d)] = T(float(normed) * float(weight[d]));
+        }
+        """,
+    )
+    _router_gate_topk_kernel = mx.fast.metal_kernel(
+        name="deepseek_v41_router_gate_topk",
+        input_names=["logits", "bias", "bias_vl", "input_ids", "params"],
+        output_names=["chosen", "weights"],
+        source="""
+        uint lane = thread_position_in_threadgroup.x & 31u;
+        uint sg = thread_position_in_threadgroup.x >> 5;
+        uint m = threadgroup_position_in_grid.y * 8u + sg;
+        uint M = uint(logits_shape[0]);
+        uint E = uint(logits_shape[1]);
+        if (m >= M) {
+            return;
+        }
+        float gate_temp = params[0];
+        float route_scale = params[1];
+        bool use_vl = (USE_VL != 0);
+        if (use_vl) {
+            int tid_val = input_ids[m];
+            use_vl = (tid_val >= int(IMG_TOK)) && (tid_val < int(IMG_TOK + 5));
+        }
+        size_t l_base = size_t(m) * size_t(E);
+        float raw_s[MAX_SLOTS];
+        float biased_s[MAX_SLOTS];
+        uint slot_e[MAX_SLOTS];
+        uint slots = 0u;
+        for (uint e = lane; e < E; e += 32u) {
+            float lv = logits[l_base + e] / gate_temp;
+            float sc;
+            if (SCORE_FUNC == 0) {
+                sc = 1.0f / (1.0f + metal::exp(-lv));
+            } else {
+                float sp = (lv > 20.0f)
+                    ? lv
+                    : ((lv > 0.0f)
+                        ? (lv + metal::log(1.0f + metal::exp(-lv)))
+                        : ((lv < -20.0f) ? metal::exp(lv) : metal::log(1.0f + metal::exp(lv))));
+                sc = metal::sqrt(sp);
+            }
+            float b = use_vl ? bias_vl[e] : bias[e];
+            raw_s[slots] = sc;
+            biased_s[slots] = sc + b;
+            slot_e[slots] = e;
+            slots++;
+        }
+
+        uint picked_idx[TOP_K];
+        float picked_raw[TOP_K];
+        for (uint k = 0u; k < uint(TOP_K); k++) {
+            float local_best = -INFINITY;
+            uint local_idx = 0xFFFFFFFFu;
+            for (uint s = 0u; s < slots; s++) {
+                float v = biased_s[s];
+                if (v > local_best) {
+                    local_best = v;
+                    local_idx = slot_e[s];
+                }
+            }
+            float g_max = simd_max(local_best);
+            uint win_idx = simd_min((local_best == g_max) ? local_idx : 0xFFFFFFFFu);
+            float my_raw = 0.0f;
+            for (uint s = 0u; s < slots; s++) {
+                if (slot_e[s] == win_idx) {
+                    my_raw = raw_s[s];
+                    biased_s[s] = -INFINITY;
+                }
+            }
+            float win_raw = simd_sum(my_raw);
+            if (lane == 0u) {
+                picked_idx[k] = win_idx;
+                picked_raw[k] = win_raw;
+            }
+        }
+        if (lane == 0u) {
+            float denom = 1.0f;
+            if (NORM_TOPK != 0 && TOP_K > 1) {
+                float ssum = 0.0f;
+                for (uint k = 0u; k < uint(TOP_K); k++) {
+                    ssum += picked_raw[k];
+                }
+                denom = ssum + 1e-20f;
+            }
+            size_t o_base = size_t(m) * size_t(TOP_K);
+            for (uint k = 0u; k < uint(TOP_K); k++) {
+                chosen[o_base + k] = int(picked_idx[k]);
+                weights[o_base + k] = (picked_raw[k] / denom) * route_scale;
+            }
+        }
+        """,
+    )
 
 
 def sinkhorn(comb: mx.array, *, iters: int, eps: mx.array) -> mx.array:
@@ -505,6 +656,107 @@ def hc_collapse(streams: mx.array, mix: mx.array) -> mx.array:
 
     out = mx.sum(mix[..., None] * streams.astype(mx.float32), axis=-2)
     return out.astype(streams.dtype)
+
+
+def hc_collapse_rmsnorm(
+    streams: mx.array,
+    mix: mx.array,
+    weight: mx.array,
+    *,
+    eps: float = 1e-20,
+) -> mx.array:
+    """Fuse ``hc_collapse`` + ``RMSNorm`` in a single Metal pass."""
+    lead = streams.shape[:-2]
+    hc, hidden = streams.shape[-2], streams.shape[-1]
+    n = int(streams.size // (hc * hidden)) if hidden and hc else 0
+    per_t = (hidden + 255) // 256
+    if (
+        _hc_collapse_rmsnorm_kernel is not None
+        and mx.default_device() == mx.gpu
+        and n > 0
+        and 1 <= hc <= 8
+        and 1 <= per_t <= 32
+        and streams.dtype in (mx.bfloat16, mx.float16, mx.float32)
+    ):
+        (out,) = _hc_collapse_rmsnorm_kernel(
+            inputs=[
+                mx.contiguous(streams.reshape(n, hc, hidden)),
+                mx.contiguous(mix.astype(mx.float32).reshape(n, hc)),
+                mx.contiguous(weight),
+                mx.array([float(eps)], dtype=mx.float32),
+            ],
+            template=[("T", streams.dtype), ("HC", hc), ("PER_T", per_t)],
+            grid=(256, n, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(n, hidden)],
+            output_dtypes=[streams.dtype],
+        )
+        return out.reshape(*lead, hidden)
+
+    return mx.fast.rms_norm(hc_collapse(streams, mix), weight, eps)
+
+
+def router_gate_topk(
+    logits: mx.array,
+    bias: mx.array,
+    bias_vl: Optional[mx.array],
+    input_ids: Optional[mx.array],
+    *,
+    image_token_id: int,
+    top_k: int,
+    score_func: str,
+    gate_temp: float,
+    norm_topk_prob: bool,
+    route_scale: float,
+) -> Optional[tuple[mx.array, mx.array]]:
+    """Fused router scoring, VL bias selection, warp top-k, and normalization."""
+    if (
+        _router_gate_topk_kernel is None
+        or mx.default_device() != mx.gpu
+        or score_func not in ("sigmoid", "sqrtsoftplus")
+        or logits.ndim != 2
+        or logits.shape[0] == 0
+        or logits.shape[1] > 512
+        or not (1 <= top_k <= 8)
+    ):
+        return None
+    m, num_exp = int(logits.shape[0]), int(logits.shape[1])
+    max_slots = (num_exp + 31) // 32
+    use_vl = (
+        bias_vl is not None
+        and input_ids is not None
+        and int(input_ids.size) == m
+    )
+    vl_arr = bias_vl if use_vl else bias
+    ids_arr = (
+        input_ids.reshape(-1).astype(mx.int32)
+        if use_vl
+        else mx.zeros((1,), dtype=mx.int32)
+    )
+    score_code = 0 if score_func == "sigmoid" else 1
+    tgs_y = (m + 7) // 8
+    chosen, weights = _router_gate_topk_kernel(
+        inputs=[
+            mx.contiguous(logits.astype(mx.float32)),
+            mx.contiguous(bias.astype(mx.float32)),
+            mx.contiguous(vl_arr.astype(mx.float32)),
+            mx.contiguous(ids_arr),
+            mx.array([float(gate_temp), float(route_scale)], dtype=mx.float32),
+        ],
+        template=[
+            ("MAX_SLOTS", max_slots),
+            ("TOP_K", int(top_k)),
+            ("SCORE_FUNC", score_code),
+            ("USE_VL", 1 if use_vl else 0),
+            ("IMG_TOK", int(image_token_id)),
+            ("NORM_TOPK", 1 if norm_topk_prob else 0),
+        ],
+        grid=(256, tgs_y, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(m, top_k), (m, top_k)],
+        output_dtypes=[mx.int32, mx.float32],
+    )
+    return chosen, weights
 
 
 def hc_expand(

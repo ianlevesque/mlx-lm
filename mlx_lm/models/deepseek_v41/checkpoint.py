@@ -18,6 +18,7 @@ import numpy as np
 
 from mlx_lm.layers.moe import QuantizedSwitchLinear, SwitchLinear
 from mlx_lm.models.deepseek_v41.engram import ResidentEngram, build_compressed_token_map
+from mlx_lm.models.deepseek_v41.layers import fuse_quantized_projections
 from mlx_lm.models.deepseek_v41.packed_bf16 import PackedBF16LMHead
 
 __all__ = [
@@ -705,6 +706,7 @@ def load_streaming(
         model.load_weights(list(weights.items()))
         if tensor_group is not None:
             model.shard(tensor_group)
+        fuse_quantized_projections(model)
         return model
 
     rank = tensor_group.rank() if tensor_group is not None else 0
@@ -890,5 +892,6 @@ def load_streaming(
         )
 
     model._is_tp_sharded = world > 1
+    fuse_quantized_projections(model)
     mx.eval(model.parameters())
     return model

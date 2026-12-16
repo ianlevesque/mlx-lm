@@ -7,14 +7,16 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.layers.common import swiglu
-from mlx_lm.layers.moe import SwitchGLU, SwitchLinear
+from mlx_lm.layers.moe import QuantizedSwitchLinear, SwitchGLU, SwitchLinear
 from mlx_lm.layers.rope import YarnRoPE
 from mlx_lm.models.deepseek_v41.config import ModelArgs
 from mlx_lm.models.deepseek_v41.kernels import (
     IMAGE_SENTINEL,
     hc_collapse,
+    hc_collapse_rmsnorm,
     hc_expand,
     hc_post_sinkhorn,
+    router_gate_topk,
     sinkhorn,
 )
 
@@ -31,7 +33,9 @@ __all__ = [
     "Router",
     "SharedMLP",
     "append",
+    "apply_o_a_proj",
     "collapse",
+    "fuse_quantized_projections",
 ]
 
 _FP4_LUT = mx.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=mx.float32)
@@ -341,12 +345,105 @@ def _sparse_attention(
     return out.reshape(batch, length, heads, dim).astype(q.dtype)
 
 
+class _FusedQPair:
+    """Non-Module holder for fused row-concatenated QuantizedLinear projections."""
+
+    __slots__ = ("weight", "scales", "group_size", "bits", "mode")
+
+    def __init__(
+        self,
+        weight: mx.array,
+        scales: mx.array,
+        group_size: int,
+        bits: int,
+        mode: str,
+    ) -> None:
+        self.weight = weight
+        self.scales = scales
+        self.group_size = group_size
+        self.bits = bits
+        self.mode = mode
+
+
+def _fuse_qlinear_pair(a: nn.Module, b: nn.Module) -> Optional[_FusedQPair]:
+    if not (isinstance(a, nn.QuantizedLinear) and isinstance(b, nn.QuantizedLinear)):
+        return None
+    if (
+        a.group_size != b.group_size
+        or a.bits != b.bits
+        or a.mode != b.mode
+        or ("biases" in a)
+        or ("biases" in b)
+        or ("bias" in a)
+        or ("bias" in b)
+        or a.weight.shape[1:] != b.weight.shape[1:]
+    ):
+        return None
+    w_cat = mx.concatenate([a.weight, b.weight], axis=0)
+    s_cat = mx.concatenate([a.scales, b.scales], axis=0)
+    mx.eval(w_cat, s_cat)
+    a_rows = int(a.weight.shape[0])
+    # Keep child weights as zero-copy slices so memory usage does not grow.
+    a.weight = w_cat[:a_rows]
+    a.scales = s_cat[:a_rows]
+    b.weight = w_cat[a_rows:]
+    b.scales = s_cat[a_rows:]
+    return _FusedQPair(w_cat, s_cat, int(a.group_size), int(a.bits), str(a.mode))
+
+
+def fuse_quantized_projections(model: Any) -> int:
+    """Fuse ``(q_a_proj, kv_proj)`` and ``(gate_proj, up_proj)`` per layer in-place."""
+    fused_count = 0
+    text = getattr(model, "model", model)
+    inner = getattr(text, "_inner", text)
+    layers = list(getattr(inner, "layers", ()))
+    if hasattr(model, "mtp") and hasattr(model.mtp, "layers"):
+        layers.extend(model.mtp.layers)
+    for layer in layers:
+        attn = getattr(getattr(layer, "self_attn", None), "inner", getattr(layer, "self_attn", None))
+        if attn is not None and hasattr(attn, "q_a_proj") and hasattr(attn, "kv_proj"):
+            pair = _fuse_qlinear_pair(attn.q_a_proj, attn.kv_proj)
+            if pair is not None:
+                attn._q_a_kv_fused = pair
+                fused_count += 1
+        mlp = getattr(getattr(layer, "mlp", None), "inner", getattr(layer, "mlp", None))
+        shared = getattr(mlp, "shared_experts", None) if mlp is not None else None
+        if shared is not None and hasattr(shared, "gate_proj") and hasattr(shared, "up_proj"):
+            pair = _fuse_qlinear_pair(shared.gate_proj, shared.up_proj)
+            if pair is not None:
+                shared._gate_up_fused = pair
+                fused_count += 1
+    return fused_count
+
+
+def apply_o_a_proj(
+    o_a_proj: nn.Module, x_3d: mx.array, group_ids: mx.array
+) -> mx.array:
+    """Apply grouped WO-A projection via batched 3-D matmul when un-biased."""
+    if isinstance(o_a_proj, QuantizedSwitchLinear) and "bias" not in o_a_proj:
+        return mx.quantized_matmul(
+            mx.contiguous(x_3d.swapaxes(0, 1)),
+            o_a_proj["weight"],
+            o_a_proj["scales"],
+            o_a_proj.get("biases"),
+            transpose=True,
+            group_size=o_a_proj.group_size,
+            bits=o_a_proj.bits,
+            mode=o_a_proj.mode,
+            global_scale=o_a_proj.global_scale,
+        ).swapaxes(0, 1)
+    if isinstance(o_a_proj, SwitchLinear) and "bias" not in o_a_proj:
+        return (x_3d.swapaxes(0, 1) @ o_a_proj["weight"].swapaxes(-1, -2)).swapaxes(0, 1)
+    return o_a_proj(x_3d[:, :, None, :], group_ids)[:, :, 0, :]
+
+
 class Attention(nn.Module):
     def __init__(self, args: ModelArgs, layer_id: int, *, is_mtp: bool = False):
         super().__init__()
         self.num_heads = args.num_attention_heads
         self.head_dim = args.head_dim
         self.rope_dim = args.qk_rope_head_dim
+        self.q_lora_rank = args.q_lora_rank
         self.o_groups = args.o_groups
         ratios = args.compress_ratios
         self.ratio = (
@@ -366,6 +463,9 @@ class Attention(nn.Module):
         )
         self.kv_proj = nn.Linear(args.hidden_size, args.head_dim, bias=False)
         self.kv_norm = nn.RMSNorm(args.head_dim, eps=args.rms_norm_eps)
+        # Non-Module _FusedQPair set by fuse_quantized_projections; child
+        # slices remain aliased to q_a_proj / kv_proj with zero extra bytes.
+        self._q_a_kv_fused: Optional[_FusedQPair] = None
         # wo_a is block diagonal: one projection per output group.
         self.o_a_proj = SwitchLinear(
             args.num_attention_heads * args.head_dim // args.o_groups,
@@ -415,13 +515,24 @@ class Attention(nn.Module):
         shared: dict[str, Optional[mx.array]],
     ) -> mx.array:
         batch, length, _ = x.shape
-        q_residual = self.q_a_norm(self.q_a_proj(x))
+        if self._q_a_kv_fused is not None:
+            f = self._q_a_kv_fused
+            qkv = mx.quantized_matmul(
+                x, f.weight, f.scales, transpose=True,
+                group_size=f.group_size, bits=f.bits, mode=f.mode,
+            )
+            q_raw = qkv[..., : self.q_lora_rank]
+            kv_raw = qkv[..., self.q_lora_rank :]
+        else:
+            q_raw = self.q_a_proj(x)
+            kv_raw = self.kv_proj(x)
+        q_residual = self.q_a_norm(q_raw)
         q = self.q_b_proj(q_residual).reshape(
             batch, length, self.num_heads, self.head_dim
         )
         q = _apply_rope(q, self.rope, rope_dim=self.rope_dim, offset=start_pos)
 
-        kv = self.kv_norm(self.kv_proj(x))
+        kv = self.kv_norm(kv_raw)
         kv = _apply_rope(kv, self.rope, rope_dim=self.rope_dim, offset=start_pos)
         kv = _fake_quant_fp8(kv, 32)
         kvs = [cache.update_window(kv)]
@@ -453,8 +564,11 @@ class Attention(nn.Module):
         output = _apply_rope(
             output, self.rope, rope_dim=self.rope_dim, offset=start_pos, inverse=True
         )
-        output = output.reshape(batch * length, self.o_groups, 1, -1)
-        output = self.o_a_proj(output, self._group_ids)
+        output = apply_o_a_proj(
+            self.o_a_proj,
+            output.reshape(batch * length, self.o_groups, -1),
+            self._group_ids,
+        )
         out = self.o_b_proj(output.reshape(batch, length, -1))
         if self.sharding_group is not None and self.sharding_group.size() > 1:
             out = mx.distributed.all_sum(out, group=self.sharding_group)
@@ -482,13 +596,24 @@ class Attention(nn.Module):
     ) -> mx.array:
         """Bidirectional attention over historical sliding-window KV plus ephemeral block KV."""
         batch, length, _ = x.shape
-        q_residual = self.q_a_norm(self.q_a_proj(x))
+        if self._q_a_kv_fused is not None:
+            f = self._q_a_kv_fused
+            qkv = mx.quantized_matmul(
+                x, f.weight, f.scales, transpose=True,
+                group_size=f.group_size, bits=f.bits, mode=f.mode,
+            )
+            q_raw = qkv[..., : self.q_lora_rank]
+            kv_raw = qkv[..., self.q_lora_rank :]
+        else:
+            q_raw = self.q_a_proj(x)
+            kv_raw = self.kv_proj(x)
+        q_residual = self.q_a_norm(q_raw)
         q = self.q_b_proj(q_residual).reshape(
             batch, length, self.num_heads, self.head_dim
         )
         q = _apply_rope(q, self.rope, rope_dim=self.rope_dim, offset=start_pos)
 
-        block_kv = self.kv_norm(self.kv_proj(x))
+        block_kv = self.kv_norm(kv_raw)
         block_kv = _apply_rope(
             block_kv, self.rope, rope_dim=self.rope_dim, offset=start_pos
         )
@@ -512,8 +637,11 @@ class Attention(nn.Module):
         output = _apply_rope(
             output, self.rope, rope_dim=self.rope_dim, offset=start_pos, inverse=True
         )
-        output = output.reshape(batch * length, self.o_groups, 1, -1)
-        output = self.o_a_proj(output, self._group_ids)
+        output = apply_o_a_proj(
+            self.o_a_proj,
+            output.reshape(batch * length, self.o_groups, -1),
+            self._group_ids,
+        )
         out = self.o_b_proj(output.reshape(batch, length, -1))
         if self.sharding_group is not None and self.sharding_group.size() > 1:
             out = mx.distributed.all_sum(out, group=self.sharding_group)
@@ -581,6 +709,20 @@ class Router(nn.Module):
         self, x: mx.array, input_ids: Optional[mx.array] = None
     ) -> tuple[mx.array, mx.array]:
         logits = x.astype(mx.float32) @ self.weight.astype(mx.float32).T
+        fused = router_gate_topk(
+            logits,
+            self.e_score_correction_bias,
+            self.bias_vl,
+            input_ids,
+            image_token_id=self.image_token_id,
+            top_k=self.top_k,
+            score_func=self.score_func,
+            gate_temp=self.gate_temp,
+            norm_topk_prob=self.norm_topk_prob,
+            route_scale=self.route_scale,
+        )
+        if fused is not None:
+            return fused
         if self.gate_temp != 1.0:
             logits = logits / self.gate_temp
         if self.score_func == "sigmoid":
@@ -626,6 +768,15 @@ class Experts(nn.Module):
         )
 
 
+@partial(mx.compile, shapeless=True)
+def _moe_combine_with_shared(
+    routed: mx.array, weights: mx.array, shared: mx.array
+) -> mx.array:
+    return mx.sum(
+        routed.astype(mx.float32) * weights[..., None].astype(mx.float32), axis=1
+    ) + shared.astype(mx.float32)
+
+
 class SharedMLP(nn.Module):
     def __init__(self, args: ModelArgs):
         super().__init__()
@@ -639,10 +790,21 @@ class SharedMLP(nn.Module):
             args.moe_intermediate_size, args.hidden_size, bias=False
         )
         self.activation = DeepseekV41SwiGLU(args.swiglu_limit)
+        self._gate_up_fused: Optional[_FusedQPair] = None
 
     def __call__(self, x: mx.array) -> mx.array:
-        gate = self.gate_proj(x)
-        up = self.up_proj(x)
+        if self._gate_up_fused is not None:
+            f = self._gate_up_fused
+            gu = mx.quantized_matmul(
+                x, f.weight, f.scales, transpose=True,
+                group_size=f.group_size, bits=f.bits, mode=f.mode,
+            )
+            half = gu.shape[-1] // 2
+            gate = gu[..., :half]
+            up = gu[..., half:]
+        else:
+            gate = self.gate_proj(x)
+            up = self.up_proj(x)
         return self.down_proj(self.activation(up, gate).astype(x.dtype))
 
 
@@ -663,8 +825,13 @@ class MoE(nn.Module):
         shape = x.shape
         flat = x.reshape(-1, self.dim)
         indices, weights = self.gate(flat, input_ids=input_ids)
-        routed = self.experts(flat, indices, weights)
-        out = routed + self.shared_experts(flat).astype(mx.float32)
+        if type(self.experts) is Experts and hasattr(self.experts, "switch_mlp"):
+            routed = self.experts.switch_mlp(flat, indices)
+            shared_out = self.shared_experts(flat)
+            out = _moe_combine_with_shared(routed, weights, shared_out)
+        else:
+            routed = self.experts(flat, indices, weights)
+            out = routed + self.shared_experts(flat).astype(mx.float32)
         if self.sharding_group is not None and self.sharding_group.size() > 1:
             out = mx.distributed.all_sum(out, group=self.sharding_group)
         return out.reshape(shape).astype(x.dtype)
@@ -758,7 +925,12 @@ class DecoderLayer(nn.Module):
                 streams.astype(mx.float32).mean(axis=2).astype(streams.dtype)
             )
         attn_pre, attn_post, attn_comb = self.attn_hc(streams)
-        h = self.input_layernorm(collapse(streams, pre_mix))
+        h = hc_collapse_rmsnorm(
+            streams,
+            pre_mix,
+            self.input_layernorm.weight,
+            eps=self.input_layernorm.eps,
+        )
         h = self.self_attn(
             h, start_pos=start_pos, window_idx=window_idx, cache=cache, shared=shared
         )
@@ -766,7 +938,12 @@ class DecoderLayer(nn.Module):
 
         ffn_pre, ffn_post, ffn_comb = self.ffn_hc(streams)
         h = self.mlp(
-            self.post_attention_layernorm(collapse(streams, attn_pre)),
+            hc_collapse_rmsnorm(
+                streams,
+                attn_pre,
+                self.post_attention_layernorm.weight,
+                eps=self.post_attention_layernorm.eps,
+            ),
             input_ids=input_ids,
         )
         streams = _expand(h, streams, ffn_post, ffn_comb)
@@ -782,7 +959,12 @@ class DecoderLayer(nn.Module):
     ) -> tuple[mx.array, mx.array]:
         """Run one DSpark MTP block step (bidirectional window+block attention + MoE)."""
         attn_pre, attn_post, attn_comb = self.attn_hc(streams)
-        h = self.input_layernorm(collapse(streams, pre_mix))
+        h = hc_collapse_rmsnorm(
+            streams,
+            pre_mix,
+            self.input_layernorm.weight,
+            eps=self.input_layernorm.eps,
+        )
         h = self.self_attn.block_draft_attention(
             h, start_pos=start_pos, cache=cache
         )
@@ -790,7 +972,12 @@ class DecoderLayer(nn.Module):
 
         ffn_pre, ffn_post, ffn_comb = self.ffn_hc(streams)
         h = self.mlp(
-            self.post_attention_layernorm(collapse(streams, attn_pre)),
+            hc_collapse_rmsnorm(
+                streams,
+                attn_pre,
+                self.post_attention_layernorm.weight,
+                eps=self.post_attention_layernorm.eps,
+            ),
             input_ids=None,
         )
         streams = _expand(h, streams, ffn_post, ffn_comb)
