@@ -1,5 +1,6 @@
 # Copyright © 2026 Apple Inc.
 
+import os
 from typing import Optional
 
 import mlx.core as mx
@@ -388,6 +389,10 @@ def unpack_bf16_weight(
     return mx.array(bits, dtype=mx.uint16).view(mx.bfloat16)
 
 
+def _unpacked_lm_head_enabled() -> bool:
+    return os.environ.get("MLX_DSV41_UNPACKED_LM_HEAD", "0") == "1"
+
+
 class PackedBF16LMHead(nn.Module):
     """Vocabulary head stored losslessly at 12 bits/weight, optionally TP-sharded."""
 
@@ -399,11 +404,18 @@ class PackedBF16LMHead(nn.Module):
         self.exponent_base = 120
         self.sharding_group: Optional[mx.distributed.Group] = None
         self._has_exceptions = False
-        self.weight = mx.zeros(
-            (self.local_vocab_size, self.hidden_size + self.hidden_size // 2),
-            dtype=mx.uint8,
-        )
-        self.row_offsets = mx.zeros((self.local_vocab_size + 1,), dtype=mx.int32)
+        if _unpacked_lm_head_enabled():
+            self.weight = mx.zeros(
+                (self.local_vocab_size, self.hidden_size),
+                dtype=mx.bfloat16,
+            )
+            self.row_offsets = mx.zeros((1,), dtype=mx.int32)
+        else:
+            self.weight = mx.zeros(
+                (self.local_vocab_size, self.hidden_size + self.hidden_size // 2),
+                dtype=mx.uint8,
+            )
+            self.row_offsets = mx.zeros((self.local_vocab_size + 1,), dtype=mx.int32)
         self.exception_entries = mx.zeros((1,), dtype=mx.int32)
 
     def refresh_exception_flag(self) -> None:
@@ -414,6 +426,15 @@ class PackedBF16LMHead(nn.Module):
         )
 
     def load_bf16(self, weight: mx.array) -> None:
+        if _unpacked_lm_head_enabled():
+            self.weight = (
+                weight if weight.dtype == mx.bfloat16 else weight.astype(mx.bfloat16)
+            )
+            self.row_offsets = mx.zeros((1,), dtype=mx.int32)
+            self.exception_entries = mx.zeros((1,), dtype=mx.int32)
+            self.local_vocab_size = int(weight.shape[0])
+            self._has_exceptions = False
+            return
         packed, base, offsets, entries = pack_bf16_weight(weight)
         self.weight = packed
         self.exponent_base = base
@@ -426,6 +447,13 @@ class PackedBF16LMHead(nn.Module):
         m = x_flat.shape[0]
         if m == 0:
             return mx.zeros((0, self.local_vocab_size), dtype=x_flat.dtype)
+        if self.weight.dtype != mx.uint8:
+            w = (
+                self.weight
+                if self.weight.dtype == x_flat.dtype
+                else self.weight.astype(x_flat.dtype)
+            )
+            return x_flat @ w.T
         if (
             _decode_gemv_kernel is not None
             and mx.default_device() == mx.gpu

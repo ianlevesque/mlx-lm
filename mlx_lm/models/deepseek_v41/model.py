@@ -753,16 +753,17 @@ class Model(nn.Module):
             ):
                 start, end = rank * local_v, (rank + 1) * local_v
                 self.lm_head.weight = self.lm_head.weight[start:end]
-                base_off = int(self.lm_head.row_offsets[start].item())
-                end_off = int(self.lm_head.row_offsets[end].item())
-                self.lm_head.row_offsets = (
-                    self.lm_head.row_offsets[start : end + 1] - base_off
-                )
-                self.lm_head.exception_entries = (
-                    self.lm_head.exception_entries[base_off:end_off]
-                    if end_off > base_off
-                    else mx.zeros((1,), dtype=mx.int32)
-                )
+                if self.lm_head.weight.dtype == mx.uint8:
+                    base_off = int(self.lm_head.row_offsets[start].item())
+                    end_off = int(self.lm_head.row_offsets[end].item())
+                    self.lm_head.row_offsets = (
+                        self.lm_head.row_offsets[start : end + 1] - base_off
+                    )
+                    self.lm_head.exception_entries = (
+                        self.lm_head.exception_entries[base_off:end_off]
+                        if end_off > base_off
+                        else mx.zeros((1,), dtype=mx.int32)
+                    )
                 self.lm_head.local_vocab_size = local_v
             self.lm_head.sharding_group = group
             self.lm_head.refresh_exception_flag()

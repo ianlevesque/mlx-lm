@@ -176,6 +176,84 @@ class TestDeepseekV41(unittest.TestCase):
         self.assertEqual(set(idx2[0].tolist()), set(ref_idx[0].tolist()))
         self.assertFalse(mx.array_equal(sc1, sc2))
 
+    def test_unpacked_lm_head_fast_path_and_shard(self):
+        import os
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from mlx_lm.models.deepseek_v41 import model as dsv41_model_mod
+        from mlx_lm.models.deepseek_v41.packed_bf16 import PackedBF16LMHead
+
+        mx.random.seed(7)
+        hidden_size, vocab_size = 128, 36
+        weight = (mx.random.normal((vocab_size, hidden_size)) * 0.25).astype(
+            mx.bfloat16
+        )
+
+        with patch.dict(os.environ, {"MLX_DSV41_UNPACKED_LM_HEAD": "1"}):
+            head = PackedBF16LMHead(hidden_size, vocab_size)
+            self.assertEqual(head.weight.dtype, mx.bfloat16)
+            head.load_bf16(weight)
+            self.assertEqual(head.weight.dtype, mx.bfloat16)
+            self.assertEqual(head.weight.shape, (vocab_size, hidden_size))
+            self.assertFalse(head._has_exceptions)
+
+            x0 = mx.zeros((0, hidden_size), dtype=mx.bfloat16)
+            self.assertEqual(head._project_local(x0).shape, (0, vocab_size))
+
+            for m in (1, 4, 17):
+                x = (mx.random.normal((m, hidden_size)) * 0.5).astype(mx.bfloat16)
+                ref = x @ weight.T
+                logits = head(x)
+                self.assertEqual(logits.dtype, mx.bfloat16)
+                self.assertTrue(mx.allclose(logits, ref, atol=1e-5, rtol=1e-5))
+                greedy = head.project_greedy_tokens(x)
+                self.assertTrue(
+                    mx.array_equal(greedy, mx.argmax(ref, axis=-1).astype(mx.int32))
+                )
+
+            args = deepseek_v41.ModelArgs(
+                vocab_size=vocab_size,
+                hidden_size=hidden_size,
+                num_hidden_layers=6,
+                num_attention_heads=4,
+                head_dim=32,
+                q_lora_rank=32,
+                qk_rope_head_dim=8,
+                o_groups=2,
+                o_lora_rank=16,
+                moe_intermediate_size=32,
+                n_routed_experts=8,
+                num_experts_per_tok=2,
+                sliding_window=4,
+                compress_ratios=(0, 2, 2, 2, 1, 1),
+                kv_source_layer_ids=(1, 4),
+                index_source_layer_ids=(1, 2, 4, 5),
+                candidate_source_layer_id=4,
+                candidate_topk_blocks=2,
+                candidate_block_size=2,
+            )
+            model = deepseek_v41.Model(args)
+            model.lm_head.load_bf16(weight)
+            fake_group = SimpleNamespace(size=lambda: 2, rank=lambda: 1)
+            with patch.object(
+                dsv41_model_mod, "shard_linear", side_effect=lambda mod, *_a, **_kw: mod
+            ), patch.object(dsv41_model_mod, "shard_inplace", return_value=None):
+                model.shard(group=fake_group)
+
+            self.assertEqual(model.lm_head.local_vocab_size, 18)
+            self.assertEqual(model.lm_head.weight.dtype, mx.bfloat16)
+            self.assertEqual(model.lm_head.weight.shape, (18, hidden_size))
+            x = (mx.random.normal((3, hidden_size)) * 0.5).astype(mx.bfloat16)
+            self.assertTrue(
+                mx.allclose(
+                    model.lm_head._project_local(x),
+                    x @ weight[18:36].T,
+                    atol=1e-5,
+                    rtol=1e-5,
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
