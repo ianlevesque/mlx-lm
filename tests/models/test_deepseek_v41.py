@@ -112,13 +112,15 @@ class TestDeepseekV41(unittest.TestCase):
         from mlx_lm.layers.common import SwiGLU
 
         _metal_nax_available.cache_clear()
-        with patch.object(mx.metal, "is_available", return_value=True), patch.object(
-            mx.metal, "device_info", return_value={"architecture": "applegpu_g17g"}
+        with patch.object(mx.metal, "is_available", return_value=True), patch(
+            "mlx_lm.layers.moe._get_metal_device_info",
+            return_value={"architecture": "applegpu_g17g"},
         ):
             self.assertTrue(_metal_nax_available())
         _metal_nax_available.cache_clear()
-        with patch.object(mx.metal, "is_available", return_value=True), patch.object(
-            mx.metal, "device_info", return_value={"architecture": "applegpu_g16p"}
+        with patch.object(mx.metal, "is_available", return_value=True), patch(
+            "mlx_lm.layers.moe._get_metal_device_info",
+            return_value={"architecture": "applegpu_g16p"},
         ):
             self.assertFalse(_metal_nax_available())
         _metal_nax_available.cache_clear()

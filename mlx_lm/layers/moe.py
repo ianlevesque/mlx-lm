@@ -1,5 +1,6 @@
 # Copyright © 2023 Apple Inc.
 
+import functools
 import math
 
 import mlx.core as mx
@@ -16,6 +17,30 @@ __all__ = [
     "SwitchMLP",
     "shard_switch_mlp",
 ]
+
+
+def _get_metal_device_info() -> dict:
+    fn = getattr(mx, "device_info", None)
+    return fn() if callable(fn) else mx.metal.device_info()
+
+
+@functools.lru_cache(maxsize=1)
+def _metal_nax_available() -> bool:
+    if not mx.metal.is_available():
+        return False
+    arch = str(_get_metal_device_info().get("architecture", "")).lower()
+    prefix = "applegpu_g"
+    idx = arch.find(prefix)
+    if idx < 0:
+        return False
+    tail = arch[idx + len(prefix) :]
+    gen_digits = ""
+    for ch in tail:
+        if ch.isdigit():
+            gen_digits += ch
+        else:
+            break
+    return bool(gen_digits) and int(gen_digits) >= 17
 
 
 def shard_switch_mlp(switch_mlp: nn.Module, group: mx.distributed.Group) -> None:

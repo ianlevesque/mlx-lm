@@ -545,17 +545,6 @@ class PackedBF16LMHead(nn.Module):
         winner = _resolve_gathered_greedy_winners(scores, gidx, self.vocab_size)
         return winner.reshape(*shape)
 
-
-def _resolve_gathered_greedy_winners(
-    scores: mx.array, gidx: mx.array, vocab_size: int
-) -> mx.array:
-    """Resolve global argmax from per-rank ``(score, global_id)`` with lowest-ID tie-break."""
-    max_score = mx.max(scores, axis=0, keepdims=True)
-    is_max = scores == max_score
-    sentinel = vocab_size + 1
-    winner = mx.min(mx.where(is_max, gidx, sentinel), axis=0).astype(mx.int32)
-    return mx.where(winner <= vocab_size, winner, gidx[0])
-
     def __call__(self, x: mx.array) -> mx.array:
         shape = x.shape[:-1]
         x_flat = x.reshape(-1, self.hidden_size)
@@ -570,3 +559,14 @@ def _resolve_gathered_greedy_winners(
             )
             out = out[:, : self.vocab_size]
         return out.reshape(*shape, self.vocab_size)
+
+
+def _resolve_gathered_greedy_winners(
+    scores: mx.array, gidx: mx.array, vocab_size: int
+) -> mx.array:
+    """Resolve global argmax from per-rank ``(score, global_id)`` with lowest-ID tie-break."""
+    max_score = mx.max(scores, axis=0, keepdims=True)
+    is_max = scores == max_score
+    sentinel = vocab_size + 1
+    winner = mx.min(mx.where(is_max, gidx, sentinel), axis=0).astype(mx.int32)
+    return mx.where(winner <= vocab_size, winner, gidx[0])
