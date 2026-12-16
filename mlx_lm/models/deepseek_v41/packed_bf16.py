@@ -1,5 +1,6 @@
 # Copyright © 2026 Apple Inc.
 
+from functools import partial
 import os
 from typing import Optional
 
@@ -557,25 +558,28 @@ class PackedBF16LMHead(nn.Module):
         if valid == 0:
             local_max_f32 = mx.full((m,), -float("inf"), dtype=mx.float32)
             global_idx = mx.full((m,), offset, dtype=mx.int32)
+            pair = mx.stack([local_max_f32.view(mx.int32), global_idx], axis=-1)
         else:
             active = (
                 local_logits
                 if valid == self.local_vocab_size
                 else local_logits[:, :valid]
             )
-            local_idx = mx.argmax(active, axis=-1).astype(mx.int32)
-            local_max = mx.take_along_axis(
-                active, local_idx[:, None], axis=-1
-            ).squeeze(-1)
-            local_max_f32 = local_max.astype(mx.float32)
-            global_idx = local_idx + mx.array(offset, dtype=mx.int32)
+            pair = _compiled_local_max_pair(active, offset)
 
-        # Gather just 8 bytes/token: [float32 max score bits, int32 global token ID].
-        pair = mx.stack([local_max_f32.view(mx.int32), global_idx], axis=-1)
         gathered = mx.distributed.all_gather(pair, group=group).reshape(world, m, 2)
-        scores = gathered[:, :, 0].view(mx.float32)
-        gidx = gathered[:, :, 1]
-        winner = _resolve_gathered_greedy_winners(scores, gidx, self.vocab_size)
+        if world == 2:
+            winner = _compiled_resolve_greedy_tp2(
+                gathered[0, :, 0].view(mx.float32),
+                gathered[1, :, 0].view(mx.float32),
+                gathered[0, :, 1],
+                gathered[1, :, 1],
+                self.vocab_size,
+            )
+        else:
+            scores = gathered[:, :, 0].view(mx.float32)
+            gidx = gathered[:, :, 1]
+            winner = _resolve_gathered_greedy_winners(scores, gidx, self.vocab_size)
         return winner.reshape(*shape)
 
     def __call__(self, x: mx.array) -> mx.array:
@@ -592,6 +596,31 @@ class PackedBF16LMHead(nn.Module):
             )
             out = out[:, : self.vocab_size]
         return out.reshape(*shape, self.vocab_size)
+
+
+@partial(mx.compile, shapeless=True)
+def _compiled_local_max_pair(active: mx.array, offset: int) -> mx.array:
+    """Reduce local vocab logits to ``[m, 2]`` ``(float32_bits, global_idx)``."""
+    local_idx = mx.argmax(active, axis=-1).astype(mx.int32)
+    local_max_f32 = mx.max(active, axis=-1).astype(mx.float32)
+    return mx.stack([local_max_f32.view(mx.int32), local_idx + offset], axis=-1)
+
+
+@partial(mx.compile, shapeless=True)
+def _compiled_resolve_greedy_tp2(
+    s0: mx.array,
+    s1: mx.array,
+    i0: mx.array,
+    i1: mx.array,
+    vocab_size: int,
+) -> mx.array:
+    """Resolve TP=2 greedy winner ID with lowest-ID tie-break in one compiled kernel."""
+    top = mx.maximum(s0, s1)
+    sentinel = vocab_size + 1
+    c0 = mx.where(s0 == top, i0, sentinel)
+    c1 = mx.where(s1 == top, i1, sentinel)
+    winner = mx.minimum(c0, c1).astype(mx.int32)
+    return mx.where(winner <= vocab_size, winner, i0)
 
 
 def _resolve_gathered_greedy_winners(

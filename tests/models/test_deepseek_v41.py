@@ -421,6 +421,74 @@ class TestDeepseekV41(unittest.TestCase):
         self.assertIsNotNone(getattr(model_ref.mtp, "_kv_proj_fused", None))
         self.assertEqual(model_ref.mtp._kv_proj_splits, (64, 64, 64))
 
+    def test_compiled_greedy_tp2_helpers_match_general_resolver(self) -> None:
+        from mlx_lm.models.deepseek_v41.packed_bf16 import (
+            _compiled_local_max_pair,
+            _compiled_resolve_greedy_tp2,
+            _resolve_gathered_greedy_winners,
+        )
+
+        # Cover distinct maxima, exact cross-rank ties (rank 0 must win), and negative logits.
+        logits_r0 = mx.array(
+            [
+                [-1.0, 5.0, -3.0, 2.0],
+                [2.5, -1.0, 0.0, 1.0],
+                [-12.0, -4.5, -8.0, -9.0],
+                [0.0, 3.0, 3.0, -1.0],
+            ],
+            dtype=mx.bfloat16,
+        )
+        logits_r1 = mx.array(
+            [
+                [1.0, 5.0, 4.0, 0.0],   # exact tie with r0 idx 1 (=5.0) -> r0 wins!
+                [2.5, 4.0, -2.0, 0.0],  # r1 idx 1+4=5 (=4.0) beats r0
+                [-5.0, -4.5, -6.0, -7.0],  # exact negative tie at -4.5 -> r0 wins!
+                [1.0, 2.0, -float("inf"), -float("inf")],
+            ],
+            dtype=mx.bfloat16,
+        )
+        p0 = _compiled_local_max_pair(logits_r0, 0)
+        p1 = _compiled_local_max_pair(logits_r1, 4)
+        # Exercise partial trailing shard where valid == 0 emits (-inf, offset).
+        empty_pair = mx.stack(
+            [
+                mx.full((4,), -float("inf"), dtype=mx.float32).view(mx.int32),
+                mx.full((4,), 4, dtype=mx.int32),
+            ],
+            axis=-1,
+        )
+        gathered = mx.stack([p0, p1], axis=0)
+        got = _compiled_resolve_greedy_tp2(
+            gathered[0, :, 0].view(mx.float32),
+            gathered[1, :, 0].view(mx.float32),
+            gathered[0, :, 1],
+            gathered[1, :, 1],
+            vocab_size=8,
+        )
+        ref = _resolve_gathered_greedy_winners(
+            gathered[:, :, 0].view(mx.float32),
+            gathered[:, :, 1],
+            vocab_size=8,
+        )
+        g_empty = mx.stack([p0, empty_pair], axis=0)
+        got_empty = _compiled_resolve_greedy_tp2(
+            g_empty[0, :, 0].view(mx.float32),
+            g_empty[1, :, 0].view(mx.float32),
+            g_empty[0, :, 1],
+            g_empty[1, :, 1],
+            vocab_size=4,
+        )
+        ref_empty = _resolve_gathered_greedy_winners(
+            g_empty[:, :, 0].view(mx.float32),
+            g_empty[:, :, 1],
+            vocab_size=4,
+        )
+        mx.eval(got, ref, got_empty, ref_empty)
+        self.assertTrue(mx.array_equal(got, ref))
+        self.assertEqual(got.tolist(), [1, 5, 1, 1])
+        self.assertTrue(mx.array_equal(got_empty, ref_empty))
+        self.assertEqual(got_empty.tolist(), [1, 0, 1, 1])
+
 
 if __name__ == "__main__":
     unittest.main()
