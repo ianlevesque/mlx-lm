@@ -500,6 +500,8 @@ class TextModel(PipelineMixin, nn.Module):
                 token_map=self._engram_token_map,
                 aux_out=captured_aux if layer.layer_idx in target_aux else None,
             )
+            if length >= 1024 and (layer.layer_idx & 7) == 7:
+                mx.eval(streams, pre_mix)
         self._last_dspark_aux = captured_aux
 
         if rank > 0:
