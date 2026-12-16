@@ -832,9 +832,10 @@ class MoE(nn.Module):
         else:
             routed = self.experts(flat, indices, weights)
             out = routed + self.shared_experts(flat).astype(mx.float32)
+        out = out.reshape(shape).astype(x.dtype)
         if self.sharding_group is not None and self.sharding_group.size() > 1:
             out = mx.distributed.all_sum(out, group=self.sharding_group)
-        return out.reshape(shape).astype(x.dtype)
+        return out
 
 
 class HyperConnection(nn.Module):

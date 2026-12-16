@@ -192,6 +192,7 @@ class ResidentEngram(nn.Module):
         self.hc_mult = args.hc_mult
         self.eps = args.rms_norm_eps
         self.sharding_group = sharding_group
+        self._norm_weights_cache: tuple[int, int, mx.array] | None = None
 
         geom = geometry or build_geometry(
             layer_ids=args.engram_layer_ids,
@@ -281,9 +282,13 @@ class ResidentEngram(nn.Module):
         kv = self.wkv(local_rows)
         if self.sharding_group is not None and self.sharding_group.size() > 1:
             kv = mx.distributed.all_sum(kv, group=self.sharding_group)
-        norm_weights = self.q_weight.astype(mx.float32) * self.k_weight.astype(
-            mx.float32
-        )
+        q_w, k_w = self.q_weight, self.k_weight
+        cache = self._norm_weights_cache
+        if cache is not None and cache[0] == id(q_w) and cache[1] == id(k_w):
+            norm_weights = cache[2]
+        else:
+            norm_weights = q_w.astype(mx.float32) * k_w.astype(mx.float32)
+            self._norm_weights_cache = (id(q_w), id(k_w), norm_weights)
         gated = engram_gate(
             streams.reshape(batch * length, hc_mult, hidden),
             kv,

@@ -826,20 +826,7 @@ def load_streaming(
             kmh = "mtp.2.markov_head.head.weight"
             if kmh in meta:
                 consumed.add(kmh)
-                mh_tm = meta[kmh]
-                if world > 1 and args.vocab_size % world == 0:
-                    per_v = args.vocab_size // world
-                    mh_arr = _to_mx(
-                        _read_rows_np(pool, mh_tm, rank * per_v, (rank + 1) * per_v),
-                        mh_tm.dtype,
-                        (per_v, args.dspark_markov_rank),
-                    )
-                    mtp.markov_head.head = nn.Linear(
-                        args.dspark_markov_rank, per_v, bias=False
-                    )
-                    mtp.markov_head.head.weight = mh_arr
-                else:
-                    mtp.markov_head.head.weight = _read_full(pool, mh_tm)
+                mtp.markov_head.head.weight = _read_full(pool, meta[kmh])
             kw_mp = "mtp.0.main_proj.weight"
             ks_mp = "mtp.0.main_proj.scale"
             if kw_mp in meta:

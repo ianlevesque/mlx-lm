@@ -716,6 +716,107 @@ class TestDeepSeekV41Components(unittest.TestCase):
         np.testing.assert_allclose(np.asarray(qkv_fused[..., 64:].astype(mx.float32)), np.asarray(pre_kv.astype(mx.float32)), rtol=1e-4, atol=1e-4)
         np.testing.assert_allclose(np.asarray(post_s.astype(mx.float32)), np.asarray(pre_s.astype(mx.float32)), rtol=1e-4, atol=1e-4)
 
+    def test_step2_prenorm_confidence_replicated_markov_and_moe_bf16(self):
+        from mlx_lm.models.deepseek_v41.layers import MoE
+
+        args = ModelArgs(
+            vocab_size=64,
+            hidden_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            head_dim=512,
+            q_lora_rank=64,
+            o_groups=2,
+            o_lora_rank=32,
+            moe_intermediate_size=64,
+            n_routed_experts=8,
+            n_shared_experts=1,
+            num_experts_per_tok=2,
+            compress_ratios=(0, 0),
+            num_nextn_predict_layers=1,
+            dspark_block_size=3,
+            dspark_target_layer_ids=(0, 1),
+            dspark_markov_rank=16,
+            dspark_n_routed_experts=4,
+            dspark_num_experts_per_tok=2,
+        )
+        m = Model(args)
+        # Distinguish pre-norm vs post-norm cleanly with non-unit mtp.norm.weight.
+        m.mtp.norm.weight = mx.full((args.hidden_size,), 7.5, dtype=mx.bfloat16)
+        mx.eval(m.parameters())
+
+        seen_conf_hidden: list[mx.array] = []
+        seen_lm_hidden: list[mx.array] = []
+        orig_conf = m.mtp.confidence_head
+        orig_lm_head = m.lm_head
+
+        class _ConfSpy(nn.Module):
+            def __call__(self, h, mk):
+                seen_conf_hidden.append(h)
+                return orig_conf(h, mk)
+
+        class _HeadSpy(nn.Module):
+            def __call__(self, h):
+                seen_lm_hidden.append(h)
+                return orig_lm_head(h)
+
+        m.mtp.confidence_head = _ConfSpy()
+        m.lm_head = _HeadSpy()
+        toks, _, conf = m.mtp.draft_block(
+            m, mx.array([5], dtype=mx.int32), m.mtp.make_cache()
+        )
+        mx.eval(toks, conf, seen_conf_hidden[0], seen_lm_hidden[0])
+        np.testing.assert_allclose(
+            np.asarray(m.mtp.norm(seen_conf_hidden[0]).astype(mx.float32)),
+            np.asarray(seen_lm_hidden[0].astype(mx.float32)),
+            rtol=1e-4,
+            atol=1e-4,
+        )
+        self.assertGreater(
+            float(
+                mx.max(
+                    mx.abs(
+                        seen_conf_hidden[0].astype(mx.float32)
+                        - seen_lm_hidden[0].astype(mx.float32)
+                    )
+                ).item()
+            ),
+            0.1,
+        )
+        m.mtp.confidence_head = orig_conf
+        m.lm_head = orig_lm_head
+
+        # Model.shard must keep markov_head.head replicated at full vocab_size.
+        class _DummyGroup:
+            def rank(self):
+                return 0
+
+            def size(self):
+                return 2
+
+        m.shard(_DummyGroup())
+        self.assertEqual(m.mtp.markov_head.head.weight.shape, (64, 16))
+        self.assertIsNotNone(m.mtp.sharding_group)
+
+        # MoE.__call__ must cast reduced output to x.dtype (bfloat16) BEFORE all_sum.
+        moe = MoE(args)
+        moe.sharding_group = _DummyGroup()
+        seen_dtypes: list[mx.Dtype] = []
+        orig_all_sum = mx.distributed.all_sum
+
+        def _spy_all_sum(arr, group=None):
+            seen_dtypes.append(arr.dtype)
+            return arr
+
+        mx.distributed.all_sum = _spy_all_sum
+        try:
+            y = moe(mx.random.normal((1, 4, 128), dtype=mx.bfloat16))
+            mx.eval(y)
+        finally:
+            mx.distributed.all_sum = orig_all_sum
+        self.assertEqual(seen_dtypes, [mx.bfloat16])
+        self.assertEqual(y.dtype, mx.bfloat16)
+
 
 if __name__ == "__main__":
     unittest.main()

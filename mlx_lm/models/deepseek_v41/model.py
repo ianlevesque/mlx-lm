@@ -266,7 +266,8 @@ class DSparkMTP(nn.Module):
             streams, pre_mix = layer.draft_block(
                 streams, pre_mix, start_pos=start_pos, cache=layer_cache
             )
-        hidden = self.norm(collapse(streams, pre_mix))[:, :n_draft, :]
+        pre_hidden = collapse(streams, pre_mix)[:, :n_draft, :]
+        hidden = self.norm(pre_hidden)
 
         group = self.sharding_group
         sharded_vocab = (
@@ -326,6 +327,19 @@ class DSparkMTP(nn.Module):
                 out_toks.append(prev[:, None])
         else:
             base_logits = target_model.lm_head(hidden).astype(mx.float32)
+            if (
+                base_logits.shape[-1] != self.args.vocab_size
+                and group is not None
+                and group.size() > 1
+            ):
+                world = group.size()
+                local_v = base_logits.shape[-1]
+                gathered = mx.distributed.all_gather(base_logits, group=group)
+                base_logits = (
+                    gathered.reshape(world, batch, n_draft, local_v)
+                    .transpose(1, 2, 0, 3)
+                    .reshape(batch, n_draft, world * local_v)
+                )[:, :, : self.args.vocab_size]
             for i in range(n_draft):
                 m_emb = self.markov_head.embed_tokens(prev)
                 markov_embeds.append(m_emb[:, None, :])
@@ -338,7 +352,7 @@ class DSparkMTP(nn.Module):
                 out_toks.append(prev[:, None])
 
         markov_stack = mx.concatenate(markov_embeds, axis=1)
-        conf_logits = self.confidence_head(hidden, markov_stack)
+        conf_logits = self.confidence_head(pre_hidden, markov_stack)
         return (
             mx.concatenate(out_toks, axis=1),
             mx.concatenate(logits_steps, axis=1) if return_logits else None,
@@ -746,17 +760,9 @@ class Model(nn.Module):
             self.lm_head.refresh_exception_flag()
         else:
             self.lm_head = shard_linear(self.lm_head, "all-to-sharded", group=group)
-        if (
-            hasattr(self, "mtp")
-            and self.args.vocab_size % size == 0
-            and self.mtp.markov_head.head.weight.shape[0] == self.args.vocab_size
-        ):
-            local_v = self.args.vocab_size // size
-            start, end = rank * local_v, (rank + 1) * local_v
-            sliced = self.mtp.markov_head.head.weight[start:end]
-            new_head = nn.Linear(self.args.dspark_markov_rank, local_v, bias=False)
-            new_head.weight = sliced
-            self.mtp.markov_head.head = new_head
+        if hasattr(self, "mtp"):
+            # Keep markov_head.head replicated across TP ranks so DSpark runs one
+            # batched LM-head all_gather followed by local on-GPU Markov steps.
             self.mtp.sharding_group = group
         self._is_tp_sharded = True
 
