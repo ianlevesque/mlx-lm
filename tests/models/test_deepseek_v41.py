@@ -447,8 +447,10 @@ class TestDeepseekV41(unittest.TestCase):
             ],
             dtype=mx.bfloat16,
         )
-        p0 = _compiled_local_max_pair(logits_r0, 0)
-        p1 = _compiled_local_max_pair(logits_r1, 4)
+        m0, g0 = _compiled_local_max_pair(logits_r0, 0)
+        m1, g1 = _compiled_local_max_pair(logits_r1, 4)
+        p0 = mx.stack([m0.view(mx.int32), g0], axis=-1)
+        p1 = mx.stack([m1.view(mx.int32), g1], axis=-1)
         # Exercise partial trailing shard where valid == 0 emits (-inf, offset).
         empty_pair = mx.stack(
             [

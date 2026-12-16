@@ -565,7 +565,9 @@ class PackedBF16LMHead(nn.Module):
                 if valid == self.local_vocab_size
                 else local_logits[:, :valid]
             )
-            pair = _compiled_local_max_pair(active, offset)
+            local_max_f32, global_idx = _compiled_local_max_pair(active, offset)
+
+        pair = mx.stack([local_max_f32.view(mx.int32), global_idx], axis=-1)
 
         gathered = mx.distributed.all_gather(pair, group=group).reshape(world, m, 2)
         if world == 2:
@@ -599,11 +601,13 @@ class PackedBF16LMHead(nn.Module):
 
 
 @partial(mx.compile, shapeless=True)
-def _compiled_local_max_pair(active: mx.array, offset: int) -> mx.array:
-    """Reduce local vocab logits to ``[m, 2]`` ``(float32_bits, global_idx)``."""
+def _compiled_local_max_pair(
+    active: mx.array, offset: int
+) -> tuple[mx.array, mx.array]:
+    """Compute local max score and offset global index for TP greedy reduction."""
     local_idx = mx.argmax(active, axis=-1).astype(mx.int32)
     local_max_f32 = mx.max(active, axis=-1).astype(mx.float32)
-    return mx.stack([local_max_f32.view(mx.int32), local_idx + offset], axis=-1)
+    return local_max_f32, local_idx + offset
 
 
 @partial(mx.compile, shapeless=True)
