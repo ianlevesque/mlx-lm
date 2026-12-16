@@ -704,11 +704,23 @@ class Router(nn.Module):
         self.gate_temp = args.gate_temp
         self.norm_topk_prob = args.norm_topk_prob
         self.route_scale = args.routed_scaling_factor
+        self._cached_weight_f32_t: Optional[tuple[int, mx.array]] = None
+
+    def _weight_f32_t(self) -> mx.array:
+        w = self.weight
+        w_id = id(w)
+        cached = self._cached_weight_f32_t
+        if cached is None or cached[0] != w_id:
+            w_f32_t = mx.contiguous(w.astype(mx.float32).T)
+            mx.eval(w_f32_t)
+            self._cached_weight_f32_t = (w_id, w_f32_t)
+            return w_f32_t
+        return cached[1]
 
     def __call__(
         self, x: mx.array, input_ids: Optional[mx.array] = None
     ) -> tuple[mx.array, mx.array]:
-        logits = x.astype(mx.float32) @ self.weight.astype(mx.float32).T
+        logits = x.astype(mx.float32) @ self._weight_f32_t()
         fused = router_gate_topk(
             logits,
             self.e_score_correction_bias,

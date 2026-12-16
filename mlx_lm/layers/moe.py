@@ -216,6 +216,18 @@ class SwitchLinear(nn.Module):
         return ql
 
 
+def _should_sort_experts(proj, indices: mx.array) -> bool:
+    if isinstance(proj, QuantizedSwitchLinear):
+        use_nax_moe = _metal_nax_available() and mx.default_device() == mx.gpu
+        sort_thresh = (
+            max(192, proj.num_experts)
+            if use_nax_moe
+            else max(64, 4 * proj.num_experts)
+        )
+        return indices.size >= sort_thresh
+    return indices.size >= 64
+
+
 class SwitchGLU(nn.Module):
     def __init__(
         self,
@@ -236,15 +248,10 @@ class SwitchGLU(nn.Module):
         x = mx.expand_dims(x, (-2, -3))
 
         # Sort tokens by expert only once average expert multiplicity warrants it:
-        # GatherQMM::eval_gpu falls back to unsorted gather_qmv when B / E < 4,
-        # so sorting earlier adds pure argsort + scatter overhead.
+        # GatherQMM::eval_gpu falls back to unsorted gather_qmv when B / E < 4
+        # (or B < max(192, E) on NAX), so sorting earlier adds pure overhead.
         indices = mx.stop_gradient(indices)
-        use_nax_moe = _metal_nax_available() and mx.default_device() == mx.gpu
-        if isinstance(self.up_proj, QuantizedSwitchLinear):
-            sort_thresh = 192 if use_nax_moe else max(64, 4 * self.up_proj.num_experts)
-            do_sort = indices.size >= sort_thresh
-        else:
-            do_sort = indices.size >= 64
+        do_sort = _should_sort_experts(self.up_proj, indices)
         idx = indices
         inv_order = None
         if do_sort:
@@ -289,16 +296,9 @@ class SwitchMLP(nn.Module):
     def __call__(self, x, indices) -> mx.array:
         x = mx.expand_dims(x, (-2, -3))
 
-        # Sort tokens by expert only once average expert multiplicity warrants it:
-        # GatherQMM::eval_gpu falls back to unsorted gather_qmv when B / E < 4,
-        # so sorting earlier adds pure argsort + scatter overhead.
+        # Sort tokens by expert only once average expert multiplicity warrants it.
         indices = mx.stop_gradient(indices)
-        use_nax_moe = _metal_nax_available() and mx.default_device() == mx.gpu
-        if isinstance(self.fc1, QuantizedSwitchLinear):
-            sort_thresh = 192 if use_nax_moe else max(64, 4 * self.fc1.num_experts)
-            do_sort = indices.size >= sort_thresh
-        else:
-            do_sort = indices.size >= 64
+        do_sort = _should_sort_experts(self.fc1, indices)
         idx = indices
         inv_order = None
         if do_sort:

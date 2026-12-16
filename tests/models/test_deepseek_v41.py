@@ -55,17 +55,18 @@ class TestDeepseekV41(unittest.TestCase):
             candidate_block_size=2,
         )
         mx.random.seed(0)
-        model = deepseek_v41.Model(args)
-        tokens = mx.random.randint(0, args.vocab_size, (2, 16))
-        full = model(tokens)
+        with mx.config.scoped_update(MLX_ENABLE_TF32=0):
+            model = deepseek_v41.Model(args)
+            tokens = mx.random.randint(0, args.vocab_size, (2, 16))
+            full = model(tokens)
 
-        cache = model.make_cache()
-        steps = []
-        for start, end in ((0, 7), (7, 15), (15, 16)):
-            steps.append(model(tokens[:, start:end], cache=cache))
-        self.assertTrue(
-            mx.allclose(mx.concatenate(steps, axis=1), full, rtol=1e-4, atol=1e-4)
-        )
+            cache = model.make_cache()
+            steps = []
+            for start, end in ((0, 7), (7, 15), (15, 16)):
+                steps.append(model(tokens[:, start:end], cache=cache))
+            self.assertTrue(
+                mx.allclose(mx.concatenate(steps, axis=1), full, rtol=1e-4, atol=1e-4)
+            )
 
     def test_packed_bf16_lm_head_tiled_and_greedy(self):
         from mlx_lm.models.deepseek_v41.packed_bf16 import (
@@ -142,6 +143,38 @@ class TestDeepseekV41(unittest.TestCase):
             y_mlp = mlp(x, idx)
         self.assertEqual(y_glu.shape, (48, 4, 32))
         self.assertEqual(y_mlp.shape, (48, 4, 32))
+
+        from mlx_lm.layers.moe import _should_sort_experts
+
+        large_proj = QuantizedSwitchLinear(32, 32, num_experts=384, bias=False, group_size=32, bits=4, mode="mxfp4")
+        with patch("mlx_lm.layers.moe._metal_nax_available", return_value=True):
+            self.assertFalse(_should_sort_experts(large_proj, mx.zeros((192,), dtype=mx.int32)))
+            self.assertTrue(_should_sort_experts(large_proj, mx.zeros((384,), dtype=mx.int32)))
+
+    def test_router_weight_f32_cache_and_invalidation(self):
+        from mlx_lm.models.deepseek_v41.config import ModelArgs
+        from mlx_lm.models.deepseek_v41.layers import Router
+
+        args = ModelArgs(hidden_size=32, n_routed_experts=8, num_experts_per_tok=2)
+        router = Router(args)
+        mx.random.seed(5)
+        w1 = (mx.random.normal((8, 32)) * 0.25).astype(mx.bfloat16)
+        router.weight = w1
+        x = (mx.random.normal((4, 32)) * 0.5).astype(mx.bfloat16)
+        idx1, sc1 = router(x)
+        mx.eval(idx1, sc1)
+
+        w2 = (mx.random.normal((8, 32)) * 0.25).astype(mx.bfloat16)
+        router.weight = w2
+        idx2, sc2 = router(x)
+        ref_logits = x.astype(mx.float32) @ w2.astype(mx.float32).T
+        ref_scores = mx.sigmoid(ref_logits)
+        ref_idx = mx.argpartition(-ref_scores, 1, axis=-1)[..., :2]
+        mx.eval(idx2, sc2, ref_idx)
+        self.assertEqual(idx2.shape, (4, 2))
+        self.assertEqual(sc2.shape, (4, 2))
+        self.assertEqual(set(idx2[0].tolist()), set(ref_idx[0].tolist()))
+        self.assertFalse(mx.array_equal(sc1, sc2))
 
 
 if __name__ == "__main__":
