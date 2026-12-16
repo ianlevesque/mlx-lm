@@ -254,6 +254,85 @@ class TestDeepseekV41(unittest.TestCase):
                 )
             )
 
+    def test_dspark_sharded_main_proj_and_fused_mtp_kv_proj(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        import mlx.nn as nn
+
+        from mlx_lm.models.deepseek_v41 import layers as dsv41_layers
+        from mlx_lm.models.deepseek_v41.model import DSparkMTP
+
+        mx.random.seed(11)
+        args = deepseek_v41.ModelArgs(
+            vocab_size=64,
+            hidden_size=64,
+            num_hidden_layers=4,
+            num_attention_heads=4,
+            head_dim=64,
+            q_lora_rank=32,
+            qk_rope_head_dim=8,
+            o_groups=2,
+            o_lora_rank=16,
+            moe_intermediate_size=32,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            sliding_window=4,
+            compress_ratios=(0, 1, 1, 1),
+            kv_source_layer_ids=(1,),
+            index_source_layer_ids=(),
+            candidate_source_layer_id=0,
+            num_nextn_predict_layers=3,
+            dspark_target_layer_ids=(1, 2),
+            dspark_n_routed_experts=4,
+            dspark_num_experts_per_tok=2,
+        )
+        mtp_full = DSparkMTP(args)
+        aux = [
+            (mx.random.normal((1, 5, 64)) * 0.25).astype(mx.bfloat16)
+            for _ in range(2)
+        ]
+        ref = mtp_full.combine_hidden_states(aux)
+        mx.eval(ref)
+
+        w = mtp_full.main_proj.weight
+        mtp0 = DSparkMTP(args, sharding_group=SimpleNamespace(size=lambda: 2, rank=lambda: 0))
+        mtp1 = DSparkMTP(args, sharding_group=SimpleNamespace(size=lambda: 2, rank=lambda: 1))
+        mtp0.main_norm.weight = mtp_full.main_norm.weight
+        mtp1.main_norm.weight = mtp_full.main_norm.weight
+        mtp0.main_proj = nn.Linear(128, 32, bias=False)
+        mtp1.main_proj = nn.Linear(128, 32, bias=False)
+        mtp0.main_proj.weight = w[:32]
+        mtp1.main_proj.weight = w[32:]
+
+        x_cat = mx.concatenate(aux, axis=-1)
+        shard0 = mtp0.main_proj(x_cat)
+        shard1 = mtp1.main_proj(x_cat)
+        gathered = mx.concatenate([shard0, shard1], axis=0)
+        with patch.object(mx.distributed, "all_gather", return_value=gathered):
+            got = mtp0.combine_hidden_states(aux)
+        mx.eval(got)
+        self.assertEqual(got.shape, (1, 5, 64))
+        self.assertTrue(mx.allclose(got, ref, atol=1e-4, rtol=1e-4))
+
+        for layer in mtp_full.layers:
+            attn = layer.self_attn
+            attn.q_a_proj = attn.q_a_proj.to_quantized(group_size=32, bits=8, mode="mxfp8")
+            attn.kv_proj = attn.kv_proj.to_quantized(group_size=32, bits=8, mode="mxfp8")
+            mlp = layer.mlp
+            for name in ("gate_proj", "up_proj"):
+                setattr(
+                    mlp.shared_experts,
+                    name,
+                    getattr(mlp.shared_experts, name).to_quantized(
+                        group_size=32, bits=8, mode="mxfp8"
+                    ),
+                )
+        model_stub = SimpleNamespace(model=SimpleNamespace(layers=[]), mtp=mtp_full)
+        dsv41_layers.fuse_quantized_projections(model_stub)
+        self.assertIsNotNone(getattr(mtp_full, "_kv_proj_fused", None))
+        self.assertEqual(mtp_full._kv_proj_splits, (64, 64, 64))
+
 
 if __name__ == "__main__":
     unittest.main()

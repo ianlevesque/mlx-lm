@@ -208,7 +208,21 @@ class DSparkMTP(nn.Module):
         self.sharding_group = sharding_group
 
     def combine_hidden_states(self, aux_hidden_states: list[mx.array]) -> mx.array:
-        return self.main_norm(self.main_proj(mx.concatenate(aux_hidden_states, axis=-1)))
+        projected = self.main_proj(mx.concatenate(aux_hidden_states, axis=-1))
+        group = self.sharding_group
+        if (
+            group is not None
+            and group.size() > 1
+            and projected.shape[-1] != self.args.hidden_size
+        ):
+            world = group.size()
+            gathered = mx.distributed.all_gather(projected, group=group)
+            projected = (
+                gathered.reshape(world, *projected.shape)
+                .moveaxis(0, -2)
+                .reshape(*projected.shape[:-1], world * projected.shape[-1])
+            )
+        return self.main_norm(projected)
 
     def make_cache(self) -> list[LayerCache]:
         return [LayerCache(self.args.sliding_window) for _ in self.layers]
@@ -770,6 +784,13 @@ class Model(nn.Module):
         else:
             self.lm_head = shard_linear(self.lm_head, "all-to-sharded", group=group)
         if hasattr(self, "mtp"):
+            if (
+                self.args.hidden_size % size == 0
+                and self.mtp.main_proj.weight.shape[0] == self.args.hidden_size
+            ):
+                self.mtp.main_proj = shard_linear(
+                    self.mtp.main_proj, "all-to-sharded", group=group
+                )
             if (
                 isinstance(self.lm_head, PackedBF16LMHead)
                 and self.lm_head.local_vocab_size * size == self.args.vocab_size

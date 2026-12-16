@@ -846,8 +846,14 @@ def load_streaming(
                 sm_mp = meta.get(ks_mp)
                 if sm_mp is not None:
                     consumed.add(ks_mp)
+                shard_mp = 0 if (world > 1 and args.hidden_size % world == 0) else None
                 mtp.main_proj = _load_linear_or_quant(
-                    pool, meta[kw_mp], sm_mp, shard_dim=None, rank=0, world=1
+                    pool,
+                    meta[kw_mp],
+                    sm_mp,
+                    shard_dim=shard_mp,
+                    rank=rank if shard_mp is not None else 0,
+                    world=world if shard_mp is not None else 1,
                 )
             for m_idx, m_layer in enumerate(mtp.layers):
                 consumed.update(

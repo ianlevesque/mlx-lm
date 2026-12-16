@@ -1,7 +1,7 @@
 # Copyright © 2026 Apple Inc.
 
 from functools import partial
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -391,6 +391,35 @@ def _fuse_qlinear_pair(a: nn.Module, b: nn.Module) -> Optional[_FusedQPair]:
     return _FusedQPair(w_cat, s_cat, int(a.group_size), int(a.bits), str(a.mode))
 
 
+def _fuse_qlinear_list(mods: Sequence[nn.Module]) -> Optional[_FusedQPair]:
+    if len(mods) < 2:
+        return None
+    first = mods[0]
+    if (
+        not isinstance(first, nn.QuantizedLinear)
+        or ("biases" in first)
+        or ("bias" in first)
+    ):
+        return None
+    for mod in mods[1:]:
+        if (
+            not isinstance(mod, nn.QuantizedLinear)
+            or mod.group_size != first.group_size
+            or mod.bits != first.bits
+            or mod.mode != first.mode
+            or ("biases" in mod)
+            or ("bias" in mod)
+            or mod.weight.shape[1:] != first.weight.shape[1:]
+        ):
+            return None
+    w_cat = mx.concatenate([m.weight for m in mods], axis=0)
+    s_cat = mx.concatenate([m.scales for m in mods], axis=0)
+    mx.eval(w_cat, s_cat)
+    return _FusedQPair(
+        w_cat, s_cat, int(first.group_size), int(first.bits), str(first.mode)
+    )
+
+
 def fuse_quantized_projections(model: Any) -> int:
     """Fuse ``(q_a_proj, kv_proj)`` and ``(gate_proj, up_proj)`` per layer in-place."""
     fused_count = 0
@@ -412,6 +441,24 @@ def fuse_quantized_projections(model: Any) -> int:
             pair = _fuse_qlinear_pair(shared.gate_proj, shared.up_proj)
             if pair is not None:
                 shared._gate_up_fused = pair
+                fused_count += 1
+    mtp = getattr(model, "mtp", None)
+    mtp_layers = getattr(mtp, "layers", None) if mtp is not None else None
+    if mtp_layers and len(mtp_layers) >= 2:
+        kv_projs = []
+        for layer in mtp_layers:
+            attn = getattr(
+                getattr(layer, "self_attn", None),
+                "inner",
+                getattr(layer, "self_attn", None),
+            )
+            if attn is not None and hasattr(attn, "kv_proj"):
+                kv_projs.append(attn.kv_proj)
+        if len(kv_projs) == len(mtp_layers):
+            fused_kv = _fuse_qlinear_list(kv_projs)
+            if fused_kv is not None:
+                mtp._kv_proj_fused = fused_kv
+                mtp._kv_proj_splits = tuple(int(p.weight.shape[0]) for p in kv_projs)
                 fused_count += 1
     return fused_count
 
