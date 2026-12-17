@@ -584,6 +584,30 @@ class PackedBF16LMHead(nn.Module):
             winner = _resolve_gathered_greedy_winners(scores, gidx, self.vocab_size)
         return winner.reshape(*shape)
 
+    @property
+    def local_vocab_offset(self) -> int:
+        group = self.sharding_group
+        if group is None or group.size() <= 1:
+            return 0
+        return int(group.rank()) * int(self.local_vocab_size)
+
+    def project_local_logits(self, x: mx.array) -> mx.array:
+        """Compute un-gathered shard logits ``[..., local_vocab_size]``."""
+        shape = x.shape[:-1]
+        x_flat = x.reshape(-1, self.hidden_size)
+        if x_flat.shape[0] == 0:
+            width = (
+                self.local_vocab_size
+                if self.sharding_group is not None and self.sharding_group.size() > 1
+                else self.vocab_size
+            )
+            return mx.zeros((*shape, width), dtype=x.dtype)
+        out = self._project_local(x_flat)
+        if self.sharding_group is None or self.sharding_group.size() <= 1:
+            out = out[:, : self.vocab_size]
+            return out.reshape(*shape, self.vocab_size)
+        return out.reshape(*shape, self.local_vocab_size)
+
     def __call__(self, x: mx.array) -> mx.array:
         shape = x.shape[:-1]
         x_flat = x.reshape(-1, self.hidden_size)
